@@ -65,53 +65,79 @@ IGNORED DIRECTORIES:
     $(printf '%s, ' "${EXCLUDE_DIRS[@]}" | sed 's/, $//')
 
 NOTE:
-    - Directories containing ONLY system files (.ini, .db, etc.) will be considered empty
+    - Directories containing ONLY system files (Thumbs.db, .DS_Store, .picasa.ini, *.thm ...)
+      are considered empty; any other file (documents, .xmp, ...) keeps the directory
+    - Only thumbnail caches (@eaDir, .thumbnails) are deleted together with their contents
+    - Directories holding .picasaoriginals, #recycle, @Recycle, @tmp, .synology or Picasa
+      with any files inside are NEVER deleted (original photos / trash are protected)
     - Nested directories are removed from deepest to shallowest
-    - Temporary directories are ignored but NOT automatically deleted
 
 EOF
 }
 
-# Build find pattern for excluded directories
-build_exclude_pattern() {
-    local pattern=""
-    for dir in "${EXCLUDE_DIRS[@]}"; do
-        if [ -z "$pattern" ]; then
-            pattern="-path '*/$dir' -prune"
-        else
-            pattern="$pattern -o -path '*/$dir' -prune"
-        fi
+# Cache directories that contain only regenerable thumbnails/indexes.
+# They are the ONLY directories this script ever deletes together with their
+# contents. Everything else listed in EXCLUDE_DIRS (.picasaoriginals with the
+# original photos, #recycle / @Recycle with the user's trash, @tmp, .synology,
+# Picasa) is protected: a directory containing them is never treated as empty.
+DISPOSABLE_DIRS=(
+    "@eaDir"
+    ".thumbnails"
+)
+
+# Build find(1) argument arrays (no eval: paths with quotes or spaces are safe).
+#   FIND_PRUNE_ARGS      : skip EXCLUDE_DIRS when listing directories
+#   FIND_EXT_ARGS        : multimedia extensions
+#   FIND_DISPOSABLE_ARGS : skip disposable cache dirs when looking for content
+#   FIND_JUNK_ARGS       : system files that do not count as content
+build_find_args() {
+    local first=1 d ext
+
+    FIND_PRUNE_ARGS=("(")
+    for d in "${EXCLUDE_DIRS[@]}"; do
+        [ "$first" -eq 1 ] || FIND_PRUNE_ARGS+=("-o")
+        FIND_PRUNE_ARGS+=("-path" "*/$d")
+        first=0
     done
-    echo "$pattern"
+    FIND_PRUNE_ARGS+=(")" "-prune")
+
+    FIND_EXT_ARGS=("(")
+    first=1
+    for ext in $IMAGE_EXTENSIONS $VIDEO_EXTENSIONS; do
+        [ "$first" -eq 1 ] || FIND_EXT_ARGS+=("-o")
+        FIND_EXT_ARGS+=("-iname" "*.$ext")
+        first=0
+    done
+    FIND_EXT_ARGS+=(")")
+
+    FIND_DISPOSABLE_ARGS=("(")
+    first=1
+    for d in "${DISPOSABLE_DIRS[@]}"; do
+        [ "$first" -eq 1 ] || FIND_DISPOSABLE_ARGS+=("-o")
+        FIND_DISPOSABLE_ARGS+=("-name" "$d")
+        first=0
+    done
+    FIND_DISPOSABLE_ARGS+=(")" "-prune")
+
+    FIND_JUNK_ARGS=("(" -name "Thumbs.db" -o -name "ehthumbs.db" -o -iname "desktop.ini"
+        -o -name ".DS_Store" -o -name ".picasa*"
+        -o "(" -name ".*" "(" -name "*.ini" -o -name "*.db" ")" ")"
+        -o -iname "*.thm" -o -iname "*.ctg" -o -iname "*.info" ")")
 }
 
-# Build pattern for multimedia file extensions
-build_extension_pattern() {
-    local extensions="$1"
-    local pattern=""
-
-    for ext in $extensions; do
-        if [ -z "$pattern" ]; then
-            pattern="-iname '*.$ext'"
-        else
-            pattern="$pattern -o -iname '*.$ext'"
-        fi
-    done
-
-    echo "$pattern"
+# Depth of $2 below $1 (src/a → 1, src/a/b → 2)
+dir_depth() {
+    local rel="${2#"$1"}"
+    local slashes="${rel//[!\/]/}"
+    echo "${#slashes}"
 }
 
-# Check if directory contains multimedia files
-has_media_files() {
+# True (0) if the directory tree holds anything worth keeping: any file that is
+# not system junk, anywhere below it, including inside protected directories
+# such as .picasaoriginals or #recycle. Disposable caches are not looked into.
+has_content() {
     local dir="$1"
-    local exclude_pattern=$(build_exclude_pattern)
-    local all_extensions="$IMAGE_EXTENSIONS $VIDEO_EXTENSIONS"
-    local extension_pattern=$(build_extension_pattern "$all_extensions")
-
-    # Search for multimedia files (only in this directory, not recursively)
-    local count=$(eval "find '$dir' -maxdepth 1 -type f \( $extension_pattern \) 2>/dev/null | wc -l")
-
-    [ "$count" -gt 0 ] && return 0 || return 1
+    [ -n "$(find "$dir" "${FIND_DISPOSABLE_ARGS[@]}" -o -type f ! "${FIND_JUNK_ARGS[@]}" -print -quit 2>/dev/null)" ]
 }
 
 # Check if directory should be ignored
@@ -131,18 +157,16 @@ should_ignore_dir() {
 find_empty_dirs() {
     local src_dir="$1"
     local min_depth="${2:-1}"
-    local exclude_pattern=$(build_exclude_pattern)
 
     # Find all directories (from deepest), excluding ignored
-    eval "find '$src_dir' $exclude_pattern -o -type d -print" | sort -r | while read -r dir; do
+    find "$src_dir" "${FIND_PRUNE_ARGS[@]}" -o -type d -print | sort -r | while IFS= read -r dir; do
         # Skip main directory if min_depth > 0
         if [ "$min_depth" -gt 0 ] && [ "$dir" = "$src_dir" ]; then
             continue
         fi
 
         # Check depth
-        local depth=$(echo "$dir" | sed "s|$src_dir||" | grep -o "/" | wc -l)
-        if [ "$depth" -lt "$min_depth" ]; then
+        if [ "$(dir_depth "$src_dir" "$dir")" -lt "$min_depth" ]; then
             continue
         fi
 
@@ -151,22 +175,17 @@ find_empty_dirs() {
             continue
         fi
 
-        # Check if directory contains multimedia files (recursively)
-        local exclude_pattern_inner=$(build_exclude_pattern)
-        local all_extensions="$IMAGE_EXTENSIONS $VIDEO_EXTENSIONS"
-        local extension_pattern=$(build_extension_pattern "$all_extensions")
+        # Keep anything that holds real content (media, documents, sidecars,
+        # Picasa originals, trash...). Only junk-only trees are candidates.
+        if has_content "$dir"; then
+            continue
+        fi
 
-        local media_count=$(eval "find '$dir' $exclude_pattern_inner -o -type f \( $extension_pattern \) -print 2>/dev/null | wc -l")
-
-        if [ "$media_count" -eq 0 ]; then
-            # Check if directory has any files (not directories)
-            local file_count=$(find "$dir" -type f 2>/dev/null | wc -l)
-
-            if [ "$file_count" -eq 0 ]; then
-                echo "$dir|EMPTY|No files"
-            else
-                echo "$dir|NO_MEDIA|No multimedia files (only system files: $file_count)"
-            fi
+        local file_count=$(find "$dir" -type f 2>/dev/null | wc -l)
+        if [ "$file_count" -eq 0 ]; then
+            echo "$dir|EMPTY|No files"
+        else
+            echo "$dir|NO_MEDIA|No multimedia files (only system files: $file_count)"
         fi
     done
 }
@@ -205,22 +224,16 @@ remove_empty_dirs() {
                     local subdirs=$(find "$dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
                     local regular_files=$(find "$dir" -maxdepth 1 -type f ! -name ".*" 2>/dev/null | wc -l)
 
-                    # Check if there are any multimedia files (not system)
-                    local media_files=$(find "$dir" -maxdepth 1 -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.gif" -o -iname "*.bmp" -o -iname "*.tiff" -o -iname "*.tif" -o -iname "*.raw" -o -iname "*.cr2" -o -iname "*.nef" -o -iname "*.arw" -o -iname "*.dng" -o -iname "*.heic" -o -iname "*.heif" -o -iname "*.webp" -o -iname "*.mp4" -o -iname "*.mov" -o -iname "*.avi" -o -iname "*.mkv" -o -iname "*.wmv" -o -iname "*.flv" -o -iname "*.webm" -o -iname "*.m4v" -o -iname "*.mpg" -o -iname "*.mpeg" -o -iname "*.3gp" -o -iname "*.mts" -o -iname "*.m2ts" \) 2>/dev/null | wc -l)
+                    # Re-check right before deleting: only junk-only trees are touched
+                    if ! has_content "$dir"; then
+                        # Remove disposable cache directories (@eaDir, .thumbnails)
+                        find "$dir" -mindepth 1 -maxdepth 1 -type d "${FIND_DISPOSABLE_ARGS[@]}" -exec rm -rf {} + 2>/dev/null
 
-                    # If only system files and system subdirectories (no multimedia files)
-                    if [ "$media_files" -eq 0 ]; then
-                        # Remove system directories (@eaDir, .thumbnails, etc.) recursively
-                        find "$dir" -maxdepth 1 -type d \( -name "@eaDir" -o -name ".thumbnails" -o -name ".picasaoriginals" -o -name "#recycle" -o -name "@Recycle" -o -name ".synology" -o -name "@tmp" \) -exec rm -rf {} + 2>/dev/null
+                        # Remove system junk files (Thumbs.db, .DS_Store, .picasa.ini, *.thm ...)
+                        find "$dir" -maxdepth 1 -type f "${FIND_JUNK_ARGS[@]}" -delete 2>/dev/null
 
-                        # Remove hidden system files (.picasa.ini, .ini, .db, .DS_Store)
-                        find "$dir" -maxdepth 1 -name ".*" -type f \( -name "*.ini" -o -name "*.db" -o -name ".picasa*" -o -name ".DS_Store" \) -delete 2>/dev/null
-
-                        # Remove Thumbs.db (non-hidden system file)
-                        find "$dir" -maxdepth 1 -name "Thumbs.db" -type f -delete 2>/dev/null
-
-                        # Remove thumbnail files (.thm, .ctg, .info etc.)
-                        find "$dir" -maxdepth 1 -type f \( -iname "*.thm" -o -iname "*.ctg" -o -iname "*.info" \) -delete 2>/dev/null
+                        # Remove subdirectories left empty (incl. empty protected ones)
+                        find "$dir" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null
 
                         # Try to remove directory again
                         if rmdir "$dir" 2>/dev/null; then
@@ -334,19 +347,16 @@ scan_empty_dirs() {
     local temp_kept=$(mktemp)
 
     # Find directories with multimedia files (which will be KEPT)
-    local exclude_pattern=$(build_exclude_pattern)
-    local all_extensions="$IMAGE_EXTENSIONS $VIDEO_EXTENSIONS"
-    local extension_pattern=$(build_extension_pattern "$all_extensions")
+    build_find_args
 
-    eval "find '$src_dir' $exclude_pattern -o -type d -print" | sort | while read -r dir; do
+    find "$src_dir" "${FIND_PRUNE_ARGS[@]}" -o -type d -print | sort | while IFS= read -r dir; do
         # Skip main directory if min_depth > 0
         if [ "$min_depth" -gt 0 ] && [ "$dir" = "$src_dir" ]; then
             continue
         fi
 
         # Check depth
-        local depth=$(echo "$dir" | sed "s|$src_dir||" | grep -o "/" | wc -l)
-        if [ "$depth" -lt "$min_depth" ]; then
+        if [ "$(dir_depth "$src_dir" "$dir")" -lt "$min_depth" ]; then
             continue
         fi
 
@@ -356,7 +366,7 @@ scan_empty_dirs() {
         fi
 
         # Check if directory contains multimedia files
-        local media_count=$(eval "find '$dir' -maxdepth 1 -type f \( $extension_pattern \) 2>/dev/null | wc -l")
+        local media_count=$(find "$dir" -maxdepth 1 -type f "${FIND_EXT_ARGS[@]}" 2>/dev/null | wc -l)
 
         if [ "$media_count" -gt 0 ]; then
             echo "$dir|$media_count" >> "$temp_kept"
@@ -496,6 +506,11 @@ main() {
     fi
 
     # Scanning
+    # Strip trailing slashes ("./src/" → "./src") so depth and root checks work
+    while [ "${#src_dir}" -gt 1 ] && [ "${src_dir%/}" != "$src_dir" ]; do
+        src_dir="${src_dir%/}"
+    done
+
     scan_empty_dirs "$src_dir" "$dry_run" "$min_depth"
 
     echo ""

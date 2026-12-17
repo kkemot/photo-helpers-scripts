@@ -43,13 +43,16 @@ IGNORE_FILE_PATTERNS=("SYNOPHOTO_THUMB_")
 # Known source types for --keepSourceTag.
 # Format: "path_pattern:TagLabel" — if the full file path contains path_pattern,
 # the TagLabel is appended to the generated filename.
+# Format: "re:REGEX:TagLabel" — REGEX (bash ERE, no ':' allowed) is matched
+# against the file NAME only. Used for short markers such as WhatsApp's
+# "-WA0001" that would otherwise match unrelated paths (e.g. "Trip-WAles/").
 # Patterns are checked in order; first match wins.
 # Add or remove entries to customise which sources get labelled.
 SOURCE_TAG_RULES=(
     "Screenshot_:Screenshot"
     "screenshot_:Screenshot"
     "Screenshots/:Screenshot"
-    "-WA:WhatsApp"
+    "re:-WA[0-9]{4}:WhatsApp"
     "WhatsApp:WhatsApp"
     "Whatsapp:WhatsApp"
     "whatsapp:WhatsApp"
@@ -63,7 +66,7 @@ SOURCE_TAG_RULES=(
     "viber:Viber"
     "FB_IMG_:Facebook"
     "FB_VID_:Facebook"
-    "received_:Facebook"
+    "re:^received_[0-9]+:Facebook"
     "Facebook:Facebook"
     "facebook:Facebook"
     "Wiadomości/:Wiadomosci"
@@ -76,6 +79,10 @@ SOURCE_TAG_RULES=(
 
 # Whether to append source tag to generated filename (set by --keepSourceTag)
 KEEP_SOURCE_TAG="no"
+
+# Latest date accepted as valid (now + 1 day tolerance for clock/timezone skew).
+# Computed once; validate_date compares against it as a fixed-width string.
+MAX_VALID_DATE="$(date -d '+1 day' '+%Y-%m-%d %H:%M:%S')"
 
 # Directories to skip (Picasa, Synology NAS, etc.)
 EXCLUDE_DIRS=(
@@ -265,9 +272,19 @@ should_ignore_file() {
 #
 extract_source_tag() {
     local file="$1"
+    local name="${file##*/}"
     for rule in "${SOURCE_TAG_RULES[@]}"; do
-        local pattern="${rule%%:*}"
         local tag="${rule##*:}"
+        if [[ "$rule" == re:* ]]; then
+            local body="${rule#re:}"
+            local regex="${body%:*}"
+            if [[ "$name" =~ $regex ]]; then
+                echo "$tag"
+                return 0
+            fi
+            continue
+        fi
+        local pattern="${rule%%:*}"
         if [[ "$file" == *"$pattern"* ]]; then
             echo "$tag"
             return 0
@@ -276,33 +293,37 @@ extract_source_tag() {
     # No rule matched — return empty (no tag appended)
 }
 
-# Build find pattern for excluded directories
-build_exclude_pattern() {
-    local pattern=""
+# Build find(1) argument arrays (no eval: paths with quotes or spaces are safe).
+#   FIND_PRUNE_ARGS : \( -path '*/dir1' -o -path '*/dir2' ... \) -prune
+#   FIND_EXT_ARGS   : \( -iname '*.ext1' -o -iname '*.ext2' ... \)
+build_find_args() {
+    FIND_PRUNE_ARGS=("(")
+    local first=1
     for dir in "${EXCLUDE_DIRS[@]}"; do
-        if [ -z "$pattern" ]; then
-            pattern="-path '*/$dir' -prune"
-        else
-            pattern="$pattern -o -path '*/$dir' -prune"
-        fi
+        [ "$first" -eq 1 ] || FIND_PRUNE_ARGS+=("-o")
+        FIND_PRUNE_ARGS+=("-path" "*/$dir")
+        first=0
     done
-    echo "$pattern"
+    FIND_PRUNE_ARGS+=(")" "-prune")
+
+    FIND_EXT_ARGS=("(")
+    first=1
+    for ext in $IMAGE_EXTENSIONS $VIDEO_EXTENSIONS; do
+        [ "$first" -eq 1 ] || FIND_EXT_ARGS+=("-o")
+        FIND_EXT_ARGS+=("-iname" "*.$ext")
+        first=0
+    done
+    FIND_EXT_ARGS+=(")")
 }
 
-# Build pattern for file extensions
-build_extension_pattern() {
-    local extensions="$1"
-    local pattern=""
-    
-    for ext in $extensions; do
-        if [ -z "$pattern" ]; then
-            pattern="-iname '*.$ext'"
-        else
-            pattern="$pattern -o -iname '*.$ext'"
-        fi
-    done
-    
-    echo "$pattern"
+# Fetch a URL into a file with curl or wget (follows redirects).
+fetch_url() {
+    local url="$1" out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$out" "$url" 2>/dev/null
+    else
+        wget -q -O "$out" "$url" 2>/dev/null
+    fi
 }
 
 # Download the latest ExifTool release from exiftool.org and install it
@@ -345,6 +366,10 @@ download_exiftool() {
     else
         version=$(wget -qO- "$base_url/ver.txt" 2>/dev/null | tr -d '[:space:]')
     fi
+    # Guard against an HTML error page or anything that is not a version number
+    if ! [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        version=""
+    fi
     if [ -z "$version" ]; then
         echo "Error: could not determine latest ExifTool version (no response from $base_url/ver.txt)."
         return 1
@@ -358,21 +383,26 @@ download_exiftool() {
         return 1
     }
     local tarball="$tmpdir/exiftool.tar.gz"
-    local url="$base_url/Image-ExifTool-${version}.tar.gz"
-
-    echo "  Downloading: $url"
-    if [ "$fetcher" = "curl" ]; then
-        if ! curl -fsSL -o "$tarball" "$url" 2>/dev/null; then
-            echo "Error: download failed."
-            rm -rf "$tmpdir"
-            return 1
+    # exiftool.org links its release archives to SourceForge; the direct
+    # exiftool.org URL is tried first and SourceForge is the fallback.
+    local urls=(
+        "$base_url/Image-ExifTool-${version}.tar.gz"
+        "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-${version}.tar.gz/download"
+    )
+    local downloaded="no"
+    local url
+    for url in "${urls[@]}"; do
+        echo "  Downloading: $url"
+        if fetch_url "$url" "$tarball" && [ -s "$tarball" ]; then
+            downloaded="yes"
+            break
         fi
-    else
-        if ! wget -q -O "$tarball" "$url" 2>/dev/null; then
-            echo "Error: download failed."
-            rm -rf "$tmpdir"
-            return 1
-        fi
+        echo "  ...not available, trying next source"
+    done
+    if [ "$downloaded" != "yes" ]; then
+        echo "Error: download failed."
+        rm -rf "$tmpdir"
+        return 1
     fi
 
     echo "  Extracting..."
@@ -455,18 +485,38 @@ get_file_md5() {
 }
 
 # Generate unique filename if file already exists
+#
+#   $1 target_path   proposed destination
+#   $2 content_file  file whose content is compared (MD5) against existing files
+#                    (the source itself, or a staged copy with EXIF already written)
+#   $3 source_file   the original source file (defaults to $2); used to detect
+#                    that the "existing" file IS the source (same inode)
+#
+# Prints one of:
+#   <path>  free destination path
+#   SKIP    an identical copy (same MD5) already exists at the destination
+#   SAME    the source file itself already sits at the destination; it must
+#           be left alone (never deleted as a "duplicate" of itself)
 generate_unique_path() {
     local target_path="$1"
-    local source_file="$2"
-    
+    local source_file="${3:-$2}"
+    local content_file="$2"
+
     # If file doesn't exist, return original path
     if [ ! -f "$target_path" ]; then
         echo "$target_path"
         return 0
     fi
-    
+
+    # The source is already at the destination (source dir == target dir,
+    # or target dir nested inside source dir on a re-run)
+    if [ "$source_file" -ef "$target_path" ]; then
+        echo "SAME"
+        return 0
+    fi
+
     # Check MD5
-    local source_md5=$(get_file_md5 "$source_file")
+    local source_md5=$(get_file_md5 "$content_file")
     local target_md5=$(get_file_md5 "$target_path")
     
     # If MD5 are identical, return "SKIP"
@@ -483,6 +533,10 @@ generate_unique_path() {
     
     local counter=1
     while [ -f "${dir}/${name}_${counter}.${ext}" ]; do
+        if [ "$source_file" -ef "${dir}/${name}_${counter}.${ext}" ]; then
+            echo "SAME"
+            return 0
+        fi
         # Check MD5 of next file
         local existing_md5=$(get_file_md5 "${dir}/${name}_${counter}.${ext}")
         if [ "$source_md5" = "$existing_md5" ]; then
@@ -532,7 +586,11 @@ extract_exif_dates() {
 
     # -T  : tab-separated single-line output, '-' for missing tags
     # -d  : format applied to date tags only (SubSec tags are unaffected)
-    exif_line=$("$EXIFTOOL" -T -d "%Y:%m:%d %H:%M:%S" \
+    # -api QuickTimeUTC : QuickTime (MP4/MOV) CreateDate/MediaCreateDate/
+    #       TrackCreateDate are stored in UTC by the spec; convert them to local
+    #       time so videos land on the same day/hour as photos. No effect on
+    #       EXIF tags of images.
+    exif_line=$("$EXIFTOOL" -T -api QuickTimeUTC -d "%Y:%m:%d %H:%M:%S" \
         -DateTimeOriginal -SubSecTimeOriginal \
         -CreateDate -SubSecTimeDigitized -SubSecTime \
         -MediaCreateDate -TrackCreateDate -ModifyDate \
@@ -645,22 +703,39 @@ scan_files() {
     echo "Documentation: See README.md and DETAILS.md in script directory for more information"
     echo ""
     
-    # Prepare exclusion pattern
-    local exclude_pattern=$(build_exclude_pattern)
-    
-    # Prepare extension pattern
-    local all_extensions="$IMAGE_EXTENSIONS $VIDEO_EXTENSIONS"
-    local extension_pattern=$(build_extension_pattern "$all_extensions")
-    
+    # Prepare find arguments (exclusions + extensions)
+    build_find_args
+
     # Find all files
     echo "Searching for files..."
+    local temp_found=$(mktemp)
     local temp_file=$(mktemp)
     local temp_file_limited=$(mktemp)
-    eval "find '$src_dir' $exclude_pattern -o -type f \( $extension_pattern \) -print" > "$temp_file"
-    
+    find "$src_dir" "${FIND_PRUNE_ARGS[@]}" -o -type f "${FIND_EXT_ARGS[@]}" -print > "$temp_found"
+
+    # Drop files matching ignore patterns BEFORE applying --limit, so that
+    # --limit=N really analyzes N files.
+    local ignored_log="$LOG_SUBDIR/log_ignored_files.log"
+    rm -f "$ignored_log"
+    local ignored_count=0
+    local f
+    while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        if should_ignore_file "$f"; then
+            echo "IGNORED: $f" >> "$ignored_log"
+            ignored_count=$((ignored_count + 1))
+        else
+            printf '%s\n' "$f"
+        fi
+    done < "$temp_found" > "$temp_file"
+    rm -f "$temp_found"
+
     # Count all files
     local total_found=$(wc -l < "$temp_file")
-    echo "Files found: $total_found"
+    echo "Files found: $((total_found + ignored_count))"
+    if [ "$ignored_count" -gt 0 ]; then
+        echo "Ignored:           $ignored_count files (pattern match, details in $ignored_log)"
+    fi
     
     # Apply limit if set
     local file_count
@@ -719,28 +794,16 @@ analyze_exif_dates() {
     local rejected_log="$log_subdir/log_rejected_dates.log"
     rm -f "$rejected_log"
     
-    # File with ignored paths
-    local ignored_log="$log_subdir/log_ignored_files.log"
-    rm -f "$ignored_log"
-    local ignored_count=0
-    
     # Process each file individually for accurate EXIF reading
     # This ensures proper date priority and avoids batch parsing issues
+    # (files matching --ignoreFile patterns were already removed in scan_files)
     local current=0
     local last_percent=-1
-    
+    [ "$total" -eq 0 ] && total=1
+
     while IFS= read -r file; do
         [ -z "$file" ] && continue
-        
-        # Skip files matching ignore patterns
-        if should_ignore_file "$file"; then
-            echo "IGNORED: $file" >> "$ignored_log"
-            ignored_count=$((ignored_count + 1))
-            total=$((total - 1))
-            [ "$total" -eq 0 ] && total=1
-            continue
-        fi
-        
+
         current=$((current + 1))
         local percent=$((current * 100 / total))
         # Show progress only when percentage changes (reduces output from ~10000 to ~100 lines)
@@ -760,13 +823,7 @@ analyze_exif_dates() {
             "$output_dir" "$output_file" "$use_fallback" "$min_year" "$rejected_log" "$log_subdir"
 
     done < "$file_list"
-    
-    # Show information about ignored files
-    if [ "$ignored_count" -gt 0 ]; then
-        echo ""
-        echo "Ignored: $ignored_count files (pattern match, details in $ignored_log)"
-    fi
-    
+
     # Show information about rejected dates
     if [ -f "$rejected_log" ]; then
         local rejected_count=$(wc -l < "$rejected_log")
@@ -902,17 +959,19 @@ write_exif_date() {
     local date="$2"
     local source="$3"
     local exif_log="${4:-./log_exif_updates.log}"
-    
+    local label="${5:-$file}"   # path shown in the log (file may be a staged temp copy)
+
     # Convert date format: 2013-04-10 09:43:42 → 2013:04:10 09:43:42
     local exif_date=$(echo "$date" | sed 's/^\([0-9]\{4\}\)-\([0-9]\{2\}\)-\([0-9]\{2\}\)/\1:\2:\3/')
-    
+
     # Write DateTimeOriginal and CreateDate tags
     # Use the auto-detected $EXIFTOOL path so the script works from any cwd.
-    if "$EXIFTOOL" -DateTimeOriginal="$exif_date" -CreateDate="$exif_date" -overwrite_original "$file" >/dev/null 2>&1; then
-        echo "[SUCCESS] $file : Added DateTimeOriginal=$exif_date (parsed from $source)" >> "$exif_log"
+    # -P keeps the file modification time unchanged.
+    if "$EXIFTOOL" -P -DateTimeOriginal="$exif_date" -CreateDate="$exif_date" -overwrite_original "$file" >/dev/null 2>&1; then
+        echo "[SUCCESS] $label : Added DateTimeOriginal=$exif_date (parsed from $source)" >> "$exif_log"
         return 0
     else
-        echo "[FAILED] $file : Could not write DateTimeOriginal=$exif_date" >> "$exif_log"
+        echo "[FAILED] $label : Could not write DateTimeOriginal=$exif_date" >> "$exif_log"
         return 1
     fi
 }
@@ -921,30 +980,50 @@ write_exif_date() {
 validate_date() {
     local date="$1"
     local min_year="${2:-1990}"  # Default 1990
-    
+
     # Check if date exists
     [ -z "$date" ] && return 1
-    
+
     # Check date format (YYYY-MM-DD HH:MM:SS)
-    if ! [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]][0-9]{2}:[0-9]{2}:[0-9]{2} ]]; then
+    if ! [[ "$date" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})[[:space:]]([0-9]{2}):([0-9]{2}):([0-9]{2}) ]]; then
         return 1
     fi
-    
-    # Extract year
-    local year=$(echo "$date" | cut -d'-' -f1)
-    
+
+    # 10# forces base 10 (otherwise "08"/"09" would be read as invalid octal)
+    local year=$((10#${BASH_REMATCH[1]}))
+    local month=$((10#${BASH_REMATCH[2]}))
+    local day=$((10#${BASH_REMATCH[3]}))
+    local hour=$((10#${BASH_REMATCH[4]}))
+    local minute=$((10#${BASH_REMATCH[5]}))
+    local second=$((10#${BASH_REMATCH[6]}))
+
     # Reject dates before minimum year (e.g. 1990, 2000)
     # Common wrong dates: 1970-01-01, 1980-01-01 (camera reset)
     if [ "$year" -lt "$min_year" ]; then
         return 1
     fi
-    
-    # Reject dates in the future
-    local current_year=$(date +%Y)
-    if [ "$year" -gt "$current_year" ]; then
+
+    # Reject impossible calendar values (e.g. 2023:00:00 from some cameras,
+    # or 20231399 parsed from a filename) — they would create 2023/13/99/
+    if [ "$month" -lt 1 ] || [ "$month" -gt 12 ] || [ "$day" -lt 1 ] || \
+       [ "$hour" -gt 23 ] || [ "$minute" -gt 59 ] || [ "$second" -gt 60 ]; then
         return 1
     fi
-    
+    local days_in_month=(0 31 28 31 30 31 30 31 31 30 31 30 31)
+    local max_day="${days_in_month[$month]}"
+    if [ "$month" -eq 2 ] && { [ $((year % 4)) -eq 0 ] && { [ $((year % 100)) -ne 0 ] || [ $((year % 400)) -eq 0 ]; }; }; then
+        max_day=29
+    fi
+    if [ "$day" -gt "$max_day" ]; then
+        return 1
+    fi
+
+    # Reject dates in the future (1 day of tolerance for clock/timezone skew).
+    # Plain string comparison works because the format is fixed-width.
+    if [[ "${date:0:19}" > "$MAX_VALID_DATE" ]]; then
+        return 1
+    fi
+
     return 0
 }
 
@@ -1024,10 +1103,9 @@ process_exif_data() {
         if [ -n "$parsed_date" ] && validate_date "$parsed_date" "$min_year"; then
             date="$parsed_date"
             date_source="Filename"
-            
-            # Write parsed date to EXIF for future reliability
-            local exif_update_log="$log_subdir/log_exif_updates.log"
-            write_exif_date "$full_path" "$date" "filename" "$exif_update_log"
+            # The parsed date is written to EXIF later by process_files, into
+            # the DESTINATION copy only — never into the source file and never
+            # in dry-run mode.
         fi
     fi
     
@@ -1112,6 +1190,30 @@ process_exif_data() {
     fi
 }
 
+# Copy/move an XMP sidecar along with its media file.
+# Supports both naming styles: photo.xmp (Lightroom) and photo.jpg.xmp (darktable).
+# An existing sidecar at the destination is never overwritten.
+transfer_sidecar() {
+    local source_file="$1" final_path="$2" task="$3" log="$4"
+    local src_side dst_side
+    for src_side in "${source_file%.*}.xmp" "${source_file%.*}.XMP" "${source_file}.xmp" "${source_file}.XMP"; do
+        [ -f "$src_side" ] || continue
+        case "$src_side" in
+            "${source_file}".xmp|"${source_file}".XMP) dst_side="${final_path}.${src_side##*.}" ;;
+            *)                                          dst_side="${final_path%.*}.${src_side##*.}" ;;
+        esac
+        if [ -e "$dst_side" ]; then
+            echo "SIDECAR KEPT: $src_side (destination $dst_side already exists)" >> "$log"
+            continue
+        fi
+        if [ "$task" = "move" ]; then
+            mv "$src_side" "$dst_side" 2>/dev/null && echo "SIDECAR MOVED: $src_side -> $dst_side" >> "$log"
+        else
+            cp -p "$src_side" "$dst_side" 2>/dev/null && echo "SIDECAR COPIED: $src_side -> $dst_side" >> "$log"
+        fi
+    done
+}
+
 # Process files (copy or move)
 process_files() {
     local exif_data="$1"
@@ -1122,9 +1224,13 @@ process_files() {
     local copied=0
     local moved=0
     local skipped=0
+    local in_place=0
     local removed=0
     local failed=0
-    
+    local with_date
+    with_date=$(grep -cF "|OK|" "$exif_data")
+    [ "$total" -eq 0 ] && total=1
+
     echo ""
     if [ "$task" = "copy" ]; then
         echo "Copying files..."
@@ -1139,9 +1245,10 @@ process_files() {
     local processed_log="$log_subdir/log_processed_files.log"
     local failed_log="$log_subdir/log_failed_files.log"
     local removed_log="$log_subdir/log_removed_duplicates.log"
-    
+    local exif_log="$log_subdir/log_exif_updates.log"
+
     # Remove old logs if they exist
-    rm -f "$skipped_log" "$processed_log" "$failed_log" "$removed_log"
+    rm -f "$skipped_log" "$processed_log" "$failed_log" "$removed_log" "$exif_log"
     
     # Temporary file with operation statuses
     local status_file=$(mktemp)
@@ -1173,15 +1280,51 @@ process_files() {
             continue
         fi
         
+        # The source already sits exactly at its destination (e.g. source dir ==
+        # target dir): nothing to do, and it must NOT be treated as a duplicate.
+        if [ "$source_file" -ef "$new_path" ]; then
+            echo "$source_file|SKIPPED|Already in place" >> "$status_file"
+            echo "SKIPPED: $source_file (already in place)" >> "$skipped_log"
+            in_place=$((in_place + 1))
+            continue
+        fi
+
+        # Date parsed from the filename is written into EXIF of the DESTINATION
+        # copy only. The copy is staged next to its destination first, so the MD5
+        # duplicate check compares like with like (a destination written in an
+        # earlier run already carries the EXIF date). The source is never modified.
+        local staged=""
+        if [ "$date_source" = "Filename" ]; then
+            staged="${target_dir}/.manage_images_staging_$$_${current}.${source_file##*.}"
+            if ! cp -p "$source_file" "$staged" 2>/dev/null; then
+                rm -f "$staged"
+                echo "$source_file|FAILED|Copy error" >> "$status_file"
+                echo "FAILED: $source_file (Copy error)" >> "$failed_log"
+                failed=$((failed + 1))
+                continue
+            fi
+            write_exif_date "$staged" "$date" "filename" "$exif_log" "$source_file"
+        fi
+
         # Check collisions and generate unique name
-        local final_path=$(generate_unique_path "$new_path" "$source_file")
-        
+        local final_path=$(generate_unique_path "$new_path" "${staged:-$source_file}" "$source_file")
+
+        if [ "$final_path" = "SAME" ]; then
+            [ -n "$staged" ] && rm -f "$staged"
+            echo "$source_file|SKIPPED|Already in place" >> "$status_file"
+            echo "SKIPPED: $source_file (already in place)" >> "$skipped_log"
+            in_place=$((in_place + 1))
+            continue
+        fi
+
         if [ "$final_path" = "SKIP" ]; then
+            [ -n "$staged" ] && rm -f "$staged"
             echo "$source_file|SKIPPED|File already exists (identical MD5)" >> "$status_file"
             echo "SKIPPED: $source_file -> $new_path (identical MD5)" >> "$skipped_log"
             skipped=$((skipped + 1))
-            
-            # In move mode remove source (duplicate already exists in target location)
+
+            # In move mode remove source (duplicate already exists in target location).
+            # generate_unique_path guarantees the existing copy is a different file.
             if [ "$task" = "move" ]; then
                 if rm "$source_file" 2>/dev/null; then
                     echo "REMOVED: $source_file (MD5 duplicate already exists: $new_path)" >> "$removed_log"
@@ -1192,28 +1335,42 @@ process_files() {
             fi
             continue
         fi
-        
+
         # Execute operation
-        if [ "$task" = "copy" ]; then
-            if cp "$source_file" "$final_path" 2>/dev/null; then
+        local op_ok="no"
+        if [ -n "$staged" ]; then
+            # Staged copy (with EXIF) becomes the destination file
+            if mv "$staged" "$final_path" 2>/dev/null; then
+                op_ok="yes"
+                if [ "$task" = "move" ] && ! rm "$source_file" 2>/dev/null; then
+                    echo "WARNING: $source_file copied to $final_path but could not be removed from source" >> "$failed_log"
+                fi
+            else
+                rm -f "$staged"
+            fi
+        elif [ "$task" = "copy" ]; then
+            cp -p "$source_file" "$final_path" 2>/dev/null && op_ok="yes"
+        else
+            mv "$source_file" "$final_path" 2>/dev/null && op_ok="yes"
+        fi
+
+        if [ "$op_ok" = "yes" ]; then
+            transfer_sidecar "$source_file" "$final_path" "$task" "$processed_log"
+            if [ "$task" = "copy" ]; then
                 echo "$source_file|COPIED|$final_path" >> "$status_file"
                 echo "COPIED: [$date_source] $date : $source_file -> $final_path" >> "$processed_log"
                 copied=$((copied + 1))
             else
-                echo "$source_file|FAILED|Copy error" >> "$status_file"
-                echo "FAILED: $source_file (Copy error)" >> "$failed_log"
-                failed=$((failed + 1))
-            fi
-        elif [ "$task" = "move" ]; then
-            if mv "$source_file" "$final_path" 2>/dev/null; then
                 echo "$source_file|MOVED|$final_path" >> "$status_file"
                 echo "MOVED: [$date_source] $date : $source_file -> $final_path" >> "$processed_log"
                 moved=$((moved + 1))
-            else
-                echo "$source_file|FAILED|Move error" >> "$status_file"
-                echo "FAILED: $source_file (Move error)" >> "$failed_log"
-                failed=$((failed + 1))
             fi
+        else
+            local op_name="Copy"
+            [ "$task" = "move" ] && op_name="Move"
+            echo "$source_file|FAILED|$op_name error" >> "$status_file"
+            echo "FAILED: $source_file ($op_name error)" >> "$failed_log"
+            failed=$((failed + 1))
         fi
     done < "$exif_data"
     
@@ -1222,7 +1379,7 @@ process_files() {
     echo "======================================"
     echo "OPERATION SUMMARY"
     echo "======================================"
-    printf "Files with valid date: %5d (ready for operation)\n" "$total"
+    printf "Files with valid date: %5d of %d (ready for operation)\n" "$with_date" "$(wc -l < "$exif_data")"
     echo ""
     if [ $copied -gt 0 ]; then
         printf "  Copied:           %5d files (%.1f%%)\n" "$copied" "$(awk "BEGIN {printf \"%.1f\", $copied * 100 / $total}")"
@@ -1232,6 +1389,9 @@ process_files() {
     fi
     if [ $skipped -gt 0 ]; then
         printf "  Skipped:            %5d files (%.1f%%) - identical MD5\n" "$skipped" "$(awk "BEGIN {printf \"%.1f\", $skipped * 100 / $total}")"
+    fi
+    if [ $in_place -gt 0 ]; then
+        printf "  Already in place:     %5d files (%.1f%%) - left untouched\n" "$in_place" "$(awk "BEGIN {printf \"%.1f\", $in_place * 100 / $total}")"
     fi
     if [ $removed -gt 0 ]; then
         printf "  Removed duplicates:   %5d files (%.1f%%) - sources deleted\n" "$removed" "$(awk "BEGIN {printf \"%.1f\", $removed * 100 / $total}")"
@@ -1311,10 +1471,8 @@ display_statistics() {
         ignored_count_stat=$(wc -l < "$LOG_SUBDIR/log_ignored_files.log")
     fi
     if [ "$ignored_count_stat" -gt 0 ]; then
-        printf "Ignored (pattern):     %5d files (excluded before EXIF analysis)\n" "$ignored_count_stat"
-        local analyzed_count=$(( total_count - ignored_count_stat ))
-        [ "$analyzed_count" -lt 0 ] && analyzed_count=0
-        printf "Analyzed:              %5d files\n" "$analyzed_count"
+        # Ignored files are removed before --limit, so total_count already excludes them
+        printf "Ignored (pattern):     %5d files (excluded before EXIF analysis, not counted above)\n" "$ignored_count_stat"
         echo ""
     fi
     

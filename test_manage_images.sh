@@ -746,10 +746,14 @@ verify() {
         "$LATEST_LOG_SUBDIR/log_exif_updates.log" 2>/dev/null || echo 0)
     assert_eq "$exif_writes" "210" "210 successful EXIF write-backs from filename parsing"
 
-    # A8: source dir after --task=move should retain only ignored thumbs and .xmp sidecars.
-    # That is exactly 15 files: 10 SYNOPHOTO_THUMB_ and 5 .xmp sidecars.
+    # A8: source dir after --task=move should retain only the 10 ignored
+    # SYNOPHOTO_THUMB_ files. XMP sidecars travel with their photos.
     local residual; residual=$(find "$INPUT_DIR" -type f | wc -l)
-    assert_eq "$residual" "15" "15 files remain in source after move"
+    assert_eq "$residual" "10" "10 files remain in source after move"
+
+    # A8b: the 5 XMP sidecars were moved next to their photos in the output.
+    local out_xmp; out_xmp=$(find "$OUTPUT_DIR" -type f -iname '*.xmp' | wc -l)
+    assert_eq "$out_xmp" "5" "5 XMP sidecars moved along with their photos"
 
     # A9: failed-files log should contain no entries for this deterministic corpus.
     assert_eq "$failed" "0" "log_failed_files.log has 0 entries"

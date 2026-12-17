@@ -21,7 +21,7 @@ Organizes photo and video files into a YYYY/MM/DD directory structure based on E
 
 - Extracts dates from EXIF metadata (DateTimeOriginal, CreateDate, MediaCreateDate, etc.)
 - Parses dates from filenames when EXIF is missing or invalid
-- Automatically writes parsed dates back to EXIF tags for future reliability
+- Writes dates parsed from filenames into EXIF of the copied/moved file (never the source, never in dry-run)
 - Validates dates (rejects common errors like 1970-01-01)
 - Handles duplicate files using MD5 checksums
 - Supports both images and videos (25+ formats)
@@ -117,9 +117,11 @@ The script attempts to extract dates from multiple sources in this order:
       The 8-digit run must be bounded by non-digits (regex anchor added in v3.1)
       so that contiguous strings like `IMG_20231015143022.jpg` (14 digits) are
       NOT mis-parsed as a date.
-   - All extracted dates are validated (min_year check) and automatically
-     written back to `DateTimeOriginal` + `CreateDate` in EXIF for future runs
-     (logged to `log_exif_updates.log`).
+   - All extracted dates are validated (min_year, valid calendar date, not
+     in the future). In copy/move mode the date is written to
+     `DateTimeOriginal` + `CreateDate` of the DESTINATION file only (logged
+     to `log_exif_updates.log`). The source file is never modified, and
+     dry-run writes nothing.
 7. XMP sidecar file (`filename.xmp` alongside the photo — Adobe, Lightroom, Darktable)
 8. Directory path (`YYYY/MM/DD` in path — day-level precision, time = 00:00:00)
 9. FileModifyDate (least reliable - system file modification date)
@@ -308,14 +310,18 @@ chmod +x remove_empty_dirs.sh
 ### What Gets Deleted
 
 1. Completely empty directories (no files)
-2. Directories containing only system files:
-   - Hidden files: .ini, .db, .DS_Store
-   - Thumbnail directories: @eaDir, .thumbnails, .picasaoriginals
-   - System directories: #recycle, @Recycle, .synology, @tmp
+2. Directories containing only system junk:
+   - Files: Thumbs.db, ehthumbs.db, desktop.ini, .DS_Store, .picasa.ini,
+     hidden .ini/.db files, *.thm, *.ctg, *.info
+   - Thumbnail cache directories: @eaDir, .thumbnails (deleted with contents)
 
 ### What Gets Preserved
 
-- Any directory containing multimedia files (images or videos)
+- Any directory containing any non-junk file anywhere below it (images,
+  videos, documents, .xmp sidecars, ...)
+- Directories containing .picasaoriginals (original photos), #recycle /
+  @Recycle (trash), @tmp, .synology or Picasa with files inside — these are
+  never deleted; only empty ones are removed
 - Directories at depth less than --min-depth
 
 ### Processing Flow - Directory Analysis
@@ -699,11 +705,12 @@ The script rejects dates with these criteria:
 
 ### EXIF Tag Writing
 
-When dates are written to EXIF:
-- DateTimeOriginal tag is updated
-- CreateDate tag is updated
-- ExifTool handles proper formatting
-- Original file EXIF is preserved/enhanced
+When dates are written to EXIF (copy/move mode, date parsed from filename):
+- DateTimeOriginal and CreateDate are set on the destination file only
+- The copy is staged next to its destination, so MD5 duplicate detection on
+  later runs compares files with identical EXIF
+- File modification time is preserved (`exiftool -P`)
+- The source file and dry-run mode are never affected
 
 ### Symlink Handling
 
@@ -722,6 +729,35 @@ File extensions are matched case-insensitively:
 ---
 
 ## Version History
+
+### Version 3.2 (December 2026)
+- **Fixed (data loss)**: `--task=move` with the target equal to (or inside)
+  the source deleted files that were already in their final location, because
+  a file was compared with itself and removed as an MD5 duplicate. Such files
+  are now reported as "Already in place" and left untouched.
+- **Fixed**: dry-run (and copy mode) modified source files by writing parsed
+  filename dates into their EXIF. The date is now written only into the
+  destination copy.
+- **Fixed (data loss)**: `remove_empty_dirs.sh --delete` ran `rm -rf` on
+  `.picasaoriginals`, `#recycle`, `@Recycle`, `@tmp` and `.synology`, deleting
+  Picasa original photos and trash. Only thumbnail caches (`@eaDir`,
+  `.thumbnails`) are deleted now; directories with any non-junk file are kept.
+- **Fixed**: ExifTool auto-download — exiftool.org serves releases from
+  SourceForge; the SourceForge URL is now used as a fallback.
+- **Fixed**: video dates. QuickTime dates (MP4/MOV) are stored in UTC; they
+  are now converted to local time (`-api QuickTimeUTC`), so videos land on
+  the same day and hour as photos.
+- **Fixed**: date validation now rejects impossible dates (month 13, day 99,
+  30 February, 00:00) and dates later than tomorrow.
+- **Fixed**: paths containing a single quote broke file scanning (`eval`);
+  find arguments are now passed as arrays in both scripts.
+- **Fixed**: `--limit=N` is applied after `--ignoreFile` filtering.
+- **Fixed**: WhatsApp / Messenger source tags match `-WA0001`-style and
+  `received_123...` file names only (not paths like `Trip-WAles/`).
+- **Added**: XMP sidecars (`photo.xmp` and `photo.jpg.xmp`) are copied/moved
+  together with their photo.
+- **Fixed**: `remove_empty_dirs.sh` with a trailing slash in the path
+  skipped top-level directories.
 
 ### Version 3.1 (June 2026)
 - **Auto-download of ExifTool**: when `Image-ExifTool/exiftool` is missing,

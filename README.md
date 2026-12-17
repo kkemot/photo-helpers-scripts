@@ -22,7 +22,7 @@ For detailed information on how each script works, functionality, and troublesho
 chmod +x manage_images.sh remove_empty_dirs.sh
 
 # 2. Test run — no files are changed (dry-run is the default).
-#    ExifTool is auto-downloaded from exiftool.org on first run if missing.
+#    ExifTool is auto-downloaded (exiftool.org / SourceForge) on first run if missing.
 ./manage_images.sh /path/to/source /path/to/target
 ```
 
@@ -120,7 +120,7 @@ LOG_DIR=/tmp/logs /path/to/scripts/manage_images.sh \
 | Tag appended | Matched patterns (in full path) |
 |---|---|
 | `_Screenshot` | `Screenshot_`, `screenshot_`, `Screenshots/` |
-| `_WhatsApp` | `-WA`, `WhatsApp`, `Whatsapp`, `whatsapp` |
+| `_WhatsApp` | `-WA0001` in file name, `WhatsApp`, `Whatsapp`, `whatsapp` |
 | `_Signal` | `Signal/`, `signal-` |
 | `_Telegram` | `Telegram`, `telegram` |
 | `_Messenger` | `Messenger`, `messenger` |
@@ -165,7 +165,7 @@ Videos: mp4, mov, avi, mkv, wmv, flv, webm, m4v, mpg, mpeg, 3gp, mts, m2ts
 
 ## Features
 
-- Auto-downloads latest ExifTool from exiftool.org on first run if absent (opt-out via `NO_AUTO_DOWNLOAD=1`)
+- Auto-downloads latest ExifTool (exiftool.org, SourceForge fallback) on first run if absent (opt-out via `NO_AUTO_DOWNLOAD=1`)
 - Prevents simultaneous execution with automatic lock file mechanism
 - Organizes logs into dated subdirectories (logs/YYYY_MM_DD_HH_MM_SS/)
 - Generates execution status report (status.log) with timing information
@@ -202,11 +202,68 @@ Then schedule this script to run periodically (e.g., daily, weekly) via Synology
 
 ## Testing
 
+### Regression tests (fast, run these first)
+
+`test_regressions.sh` checks both scripts for correctness in ~30 seconds.
+Each test builds a tiny scenario in a temporary directory, runs the real
+script and inspects the files on disk. It covers:
+
+- `move` with target == source (or nested inside it) never deletes files
+- dry-run modifies nothing; parsed dates are written only into the destination copy
+- MD5 duplicates and `_1` collision suffixes; re-runs create no extra copies
+- date validation (month 13, 30 February, future dates), leap days
+- paths with apostrophes and spaces
+- video dates stored in UTC converted to local time
+- `--keepSourceTag`, `--limit` + `--ignoreFile`, XMP sidecars moved with photos
+- `remove_empty_dirs.sh` keeps Picasa originals, trash, documents and sidecars,
+  deletes only empty / junk-only folders, honours `--min-depth`
+
+```bash
+# Regression tests only (~30 s)
+./test_regressions.sh
+
+# Regression tests + the 500-file smoke test below (~4 min)
+./test_regressions.sh --with-smoke
+
+# Keep the temporary directory for inspection
+./test_regressions.sh --keep
+```
+
+Exit codes: `0` = all passed, `1` = failures (listed at the end), `2` = setup
+error (ExifTool missing and could not be downloaded).
+
+### Performance benchmark
+
+`--benchmark` generates a corpus (50% photos with EXIF, 30% photos dated only
+by filename, 20% videos), times four phases — dry-run analysis, copy, copy
+re-run (all duplicates) and move — checks that each produced the right result,
+and prints an **EFFICIENCY** summary: time, files/s and ms per file for each
+phase, ExifTool startup share, raw disk speed (cp + MD5), and projected run
+times for 1 000 / 10 000 / 50 000 files.
+
+```bash
+# Benchmark with 200 files (~4 min)
+./test_regressions.sh --benchmark
+
+# Everything: regression tests + smoke test + benchmark
+./test_regressions.sh --all
+
+# Larger corpus, 5 MB videos, fail if copy is slower than 2 files/s,
+# and log the results to compare runs over time (e.g. before/after a change)
+./test_regressions.sh --bench-files=500 --bench-video-mb=5 --min-rate=2 --bench-csv=bench.csv
+```
+
+Example (laptop, WSL2, 200 files): analysis 5.9 files/s, copy 3.7 files/s;
+~56% of the analysis time is ExifTool startup (one process per file), so the
+disk is not the bottleneck.
+
+### Integration smoke test
+
 `test_manage_images.sh` is an integration smoke test that generates ~500
 synthetic photo/video files across 23 categories (every supported date source,
 all 8 filename patterns, XMP sidecar, duplicates, ignored thumbs, the
 pattern-8 trap, UTF-8 paths), runs `manage_images.sh --task=move` against
-them, asserts 12 invariants on the output, and reports PASS/FAIL with total
+them, asserts 13 invariants on the output, and reports PASS/FAIL with total
 elapsed time.
 
 ```bash
