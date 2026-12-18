@@ -598,7 +598,7 @@ generate_unique_path() {
             fi
             existing_md5=$(get_file_md5 "$v")
             if [ -n "$existing_md5" ] && [ "$source_md5" = "$existing_md5" ]; then
-                echo "SKIP"
+                echo "SKIP${SEP}$v"
                 return 0
             fi
         done
@@ -638,16 +638,66 @@ is_video_file() {
 # Arguments shared by single-file and batch reads.
 # -T  : tab-separated single-line output, '-' for missing tags
 # -d  : format applied to date tags only (SubSec tags are unaffected)
-# -api QuickTimeUTC : QuickTime (MP4/MOV) CreateDate/MediaCreateDate/
-#       TrackCreateDate are stored in UTC by the spec; convert them to local
-#       time so videos land on the same day/hour as photos. No effect on
-#       EXIF tags of images.
-EXIF_READ_ARGS=(-T -api QuickTimeUTC -d "%Y:%m:%d %H:%M:%S")
+# Video (QuickTime) dates are read as stored and converted by
+# adjust_video_times: UTC -> local time unless the file shows that the device
+# wrote local time (see there).
+EXIF_READ_ARGS=(-T -d "%Y:%m:%d %H:%M:%S")
 # Error/Warning come last: ExifTool's own report about a broken file.
+# FileModifyDate/Make: evidence for the video time zone (adjust_video_times).
 EXIF_DATE_TAGS=(-DateTimeOriginal -SubSecTimeOriginal
     -CreateDate -SubSecTimeDigitized -SubSecTime
     -MediaCreateDate -TrackCreateDate -ModifyDate
-    -Error -Warning -MIMEType)
+    -Error -Warning -MIMEType -FileModifyDate -Make)
+
+# Camera makers whose videos store LOCAL time in QuickTime dates (phones
+# store UTC as the QuickTime spec says). Case-insensitive ERE on Make.
+LOCAL_TIME_MAKERS_RE='nikon|canon|sony|panasonic|olympus|om digital|fujifilm|pentax|ricoh|casio|kodak|leica|sigma|minolta'
+
+# epoch_of "YYYY:MM:DD HH:MM:SS" [utc] -> seconds since 1970 (REPLY), "" if invalid
+epoch_of() {
+    local v="$1"
+    REPLY=$(date -d "${v:0:4}-${v:5:2}-${v:8:2} ${v:11:8}${2:+ UTC}" +%s 2>/dev/null)
+}
+
+# adjust_video_times FILE — for videos, turn the QuickTime dates in the EXIF_*
+# globals into local time. QuickTime stores UTC by the spec (phones do), but
+# many cameras store local time. The stored value is kept as local time when:
+#   - Make is a camera maker known to store local time, or
+#   - the file's own modification time (kept from the original) matches the
+#     stored value read as local time, and not the value read as UTC.
+# Otherwise it is converted from UTC. Sets VIDEO_TIME_ZONE to UTC/local/"".
+adjust_video_times() {
+    VIDEO_TIME_ZONE=""
+    is_video_file "$1" || return 0
+    local raw="${EXIF_CREATE_DATE:-${EXIF_MEDIA_CREATE:-$EXIF_TRACK_CREATE}}"
+    [[ "$raw" =~ ^[0-9]{4}:[0-9]{2}:[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2} ]] || return 0
+    [[ "$raw" == 0000* ]] && return 0
+
+    VIDEO_TIME_ZONE="UTC"
+    if [ -n "$EXIF_MAKE" ] && [[ "${EXIF_MAKE,,}" =~ $LOCAL_TIME_MAKERS_RE ]]; then
+        VIDEO_TIME_ZONE="local"
+    elif [[ "$EXIF_FILE_MODIFY" =~ ^[0-9]{4}:[0-9]{2}:[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2} ]]; then
+        local m rl ru dl du
+        epoch_of "$EXIF_FILE_MODIFY"; m="$REPLY"
+        epoch_of "$raw"; rl="$REPLY"
+        epoch_of "$raw" utc; ru="$REPLY"
+        if [ -n "$m" ] && [ -n "$rl" ] && [ -n "$ru" ]; then
+            dl=$(( m - rl )); dl=${dl#-}
+            du=$(( m - ru )); du=${du#-}
+            if [ "$dl" -le 600 ] && [ "$du" -gt 600 ]; then VIDEO_TIME_ZONE="local"; fi
+        fi
+    fi
+    [ "$VIDEO_TIME_ZONE" = "UTC" ] || return 0
+
+    local var v
+    for var in EXIF_CREATE_DATE EXIF_MEDIA_CREATE EXIF_TRACK_CREATE EXIF_MODIFY_DATE; do
+        v="${!var}"
+        [[ "$v" =~ ^[0-9]{4}:[0-9]{2}:[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2} ]] || continue
+        [[ "$v" == 0000* ]] && continue
+        v=$(date -d "${v:0:4}-${v:5:2}-${v:8:2} ${v:11:8} UTC" +"%Y:%m:%d %H:%M:%S" 2>/dev/null) || continue
+        [ -n "$v" ] && printf -v "$var" '%s' "$v"
+    done
+}
 
 # Parse one tab-separated line of EXIF_DATE_TAGS into EXIF_* globals.
 # EXIF_ROW_FOUND=no when ExifTool returned nothing for the file (unreadable).
@@ -658,11 +708,13 @@ set_exif_from_line() {
         EXIF_DATETIME_ORIGINAL EXIF_SUBSEC_ORIG \
         EXIF_CREATE_DATE EXIF_SUBSEC_DIG EXIF_SUBSEC_TIME \
         EXIF_MEDIA_CREATE EXIF_TRACK_CREATE EXIF_MODIFY_DATE \
-        EXIF_ERROR EXIF_WARNING EXIF_MIME \
+        EXIF_ERROR EXIF_WARNING EXIF_MIME EXIF_FILE_MODIFY EXIF_MAKE \
         <<< "$1"
     [ "$EXIF_ERROR"   = "-" ] && EXIF_ERROR=""
     [ "$EXIF_WARNING" = "-" ] && EXIF_WARNING=""
     [ "$EXIF_MIME"    = "-" ] && EXIF_MIME=""
+    [ "$EXIF_FILE_MODIFY" = "-" ] && EXIF_FILE_MODIFY=""
+    [ "$EXIF_MAKE"    = "-" ] && EXIF_MAKE=""
 
     # Normalize exiftool's missing-value marker '-' to empty string so that
     # downstream `[ -n "$x" ]` checks behave correctly.
@@ -777,6 +829,7 @@ analyze_chunk() {
             continue
         fi
 
+        adjust_video_times "$file"
         process_exif_data "$file" "$EXIF_DATETIME_ORIGINAL" "$EXIF_SUBSEC_ORIG" \
             "$EXIF_CREATE_DATE" "$EXIF_SUBSEC_DIG" "$EXIF_SUBSEC_TIME" \
             "$EXIF_MEDIA_CREATE" "$EXIF_TRACK_CREATE" "$EXIF_MODIFY_DATE" \
@@ -945,6 +998,8 @@ scan_files() {
             echo "Files to process: 0 (no files found)"
         fi
         process_files "$temp_exif" "$task" "$LOG_SUBDIR"
+    else
+        process_files "$temp_exif" plan "$LOG_SUBDIR"
     fi
     
     # Statistics
@@ -1387,6 +1442,11 @@ process_exif_data() {
     # Generate new path
     if [ -n "$date" ]; then
         local new_path=$(generate_new_path "$full_path" "$date" "$output_dir")
+        # video QuickTime date: show which time zone rule was applied
+        case "$date_source" in
+            CreateDate|MediaCreateDate|TrackCreateDate|ModifyDate)
+                [ -n "${VIDEO_TIME_ZONE:-}" ] && date_source="$date_source ($VIDEO_TIME_ZONE)" ;;
+        esac
         echo "$full_path${SEP}$date${SEP}OK${SEP}$new_path${SEP}$date_source" >> "$output_file"
     else
         echo "$full_path${SEP}${SEP}NONE${SEP}${SEP}" >> "$output_file"
@@ -1522,7 +1582,9 @@ process_chunk() {
     local failed_log="$log_subdir/log_failed_files.log"
     local removed_log="$log_subdir/log_removed_duplicates.log"
     local exif_log="$log_subdir/log_exif_updates.log"
-    local total current=0 last_percent=-1 percent
+    local plan_log="$log_subdir/log_planned_changes.log"
+    local total current=0 last_percent=-1 percent kind
+    local -A planned=()
     total=$(wc -l < "$exif_data")
     [ "$total" -eq 0 ] && total=1
     : > "$status_file"
@@ -1539,17 +1601,53 @@ process_chunk() {
             fi
         fi
 
+        kind="photo"; is_video_file "$source_file" && kind="video"
+
         # Damaged/unreadable files stay in the source (reason in the date field)
         if [ "$status" = "DAMAGED" ]; then
-            echo "$source_file${SEP}FAILED${SEP}Damaged: $date" >> "$status_file"
+            echo "$source_file${SEP}FAILED${SEP}Damaged: $date${SEP}$kind${SEP}damaged" >> "$status_file"
             echo "FAILED: $source_file (damaged, left in place: $date)" >> "$failed_log"
             continue
         fi
 
         # Skip files without date
         if [ "$status" != "OK" ]; then
-            echo "$source_file${SEP}FAILED${SEP}No EXIF date" >> "$status_file"
+            echo "$source_file${SEP}FAILED${SEP}No EXIF date${SEP}$kind${SEP}nodate" >> "$status_file"
             echo "FAILED: $source_file (No EXIF date)" >> "$failed_log"
+            continue
+        fi
+
+        # Preview (dry-run): decide what WOULD happen, change nothing
+        if [ "$task" = "plan" ]; then
+            local fp dup note=""
+            if [ "$source_file" -ef "$new_path" ]; then
+                fp="SAME"
+            else
+                fp=$(generate_unique_path "$new_path" "$source_file" "$source_file" "")
+            fi
+            if [[ "$fp" == SKIP${SEP}* ]]; then dup="${fp#SKIP$SEP}"; fp="SKIP"; fi
+            # A date taken from the file name is written to EXIF of the placed
+            # file first, so the real run decides only afterwards: the file can
+            # then turn out identical to one already in the target.
+            if [ "$date_source" = "Filename" ] && [ "$fp" != "UNREADABLE" ]; then
+                echo "$source_file${SEP}EXIF_FROM_NAME" >> "${plan_log}.names"
+                echo "DATE FROM NAME [$kind]: $source_file (date $date written to EXIF; the result may then be identical to a file in the target and count as a duplicate)" >> "$plan_log"
+            fi
+            case "$fp" in
+                SAME)
+                    echo "$source_file${SEP}IN_PLACE${SEP}${SEP}$kind" >> "$status_file" ;;
+                SKIP)
+                    echo "$source_file${SEP}DUPLICATE${SEP}$dup${SEP}$kind" >> "$status_file"
+                    echo "DUPLICATE [$kind]: $source_file (identical file: $dup)" >> "$plan_log" ;;
+                UNREADABLE)
+                    echo "$source_file${SEP}FAILED${SEP}Cannot read file${SEP}$kind${SEP}unreadable" >> "$status_file"
+                    echo "UNREADABLE [$kind]: $source_file" >> "$plan_log" ;;
+                *)
+                    [ -n "${planned[$fp]+x}" ] && note=" (this name is also planned for another file: it gets the next free number)"
+                    planned["$fp"]=1
+                    echo "$source_file${SEP}PLANNED${SEP}$fp${SEP}$kind" >> "$status_file"
+                    echo "MOVE [$kind] [$date_source]: $source_file -> $fp$note" >> "$plan_log" ;;
+            esac
             continue
         fi
 
@@ -1615,9 +1713,10 @@ process_chunk() {
         # Choose a free name (or detect an identical copy) and place the file
         # without overwriting anything. If the chosen name gets taken in the
         # meantime, the next free name is chosen.
-        local final_path="" op_ok="no" attempt rc
+        local final_path="" dup_path="$new_path" op_ok="no" attempt rc
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
             final_path=$(generate_unique_path "$new_path" "${staged:-$source_file}" "$source_file" "$content_md5")
+            if [[ "$final_path" == SKIP${SEP}* ]]; then dup_path="${final_path#SKIP$SEP}"; final_path="SKIP"; fi
             case "$final_path" in SAME|SKIP|UNREADABLE) break ;; esac
             if [ -n "$staged" ]; then
                 place_noclobber "$staged" "$final_path"; rc=$?
@@ -1646,14 +1745,14 @@ process_chunk() {
         if [ "$final_path" = "SKIP" ]; then
             [ -n "$staged" ] && rm -f -- "$staged"
             echo "$source_file${SEP}SKIPPED${SEP}File already exists (identical MD5)" >> "$status_file"
-            echo "SKIPPED: $source_file -> $new_path (identical MD5)" >> "$skipped_log"
+            echo "SKIPPED: $source_file -> $dup_path (identical MD5)" >> "$skipped_log"
 
             # In move mode remove source (duplicate already exists in target location).
             # generate_unique_path guarantees the existing copy is a different
             # file whose readable content has the same MD5.
             if [ "$task" = "move" ]; then
                 if rm -- "$source_file" 2>/dev/null; then
-                    echo "REMOVED: $source_file (MD5 duplicate already exists: $new_path)" >> "$removed_log"
+                    echo "REMOVED: $source_file (MD5 duplicate already exists: $dup_path)" >> "$removed_log"
                 else
                     echo "FAILED to remove: $source_file" >> "$removed_log"
                 fi
@@ -1691,6 +1790,47 @@ process_chunk() {
     exif_server_stop
 }
 
+# show_plan_summary STATUS_FILE PLAN_LOG — counts of the preview, photos and
+# videos separately: what --task=move / --task=copy would do.
+show_plan_summary() {
+    local status_file="$1" plan_log="$2"
+    echo ""
+    echo ""
+    echo "======================================"
+    echo "PLANNED CHANGES (preview - nothing was changed)"
+    echo "======================================"
+    awk -F"$SEP" '
+        { k = ($4 == "video") ? "v" : "p"
+          s = $2; if (s == "FAILED") s = ($5 != "" ? $5 : "unreadable")
+          c[s, k]++; t[k]++ }
+        function row(label, s, note) {
+            printf "  %-30s %8d %8d%s\n", label, c[s,"p"]+0, c[s,"v"]+0, note }
+        END {
+            printf "  %-30s %8s %8s\n", "", "photos", "videos"
+            row("Move / rename:", "PLANNED", "")
+            row("Duplicate of a file in target:", "DUPLICATE", "   move: source deleted, copy: skipped")
+            row("Already in place:", "IN_PLACE", "   untouched")
+            row("Damaged (held back):", "damaged", "   untouched")
+            row("No date (left alone):", "nodate", "   untouched")
+            row("Unreadable:", "unreadable", "   untouched")
+            printf "  %-30s %8d %8d\n", "Total:", t["p"]+0, t["v"]+0
+        }' "$status_file"
+    echo "======================================"
+    if [ -s "${plan_log}.names" ]; then
+        echo "Date from file name:  $(wc -l < "${plan_log}.names") files get the date written to EXIF first;"
+        echo "                      some may then match a file in the target and count as duplicates."
+        rm -f -- "${plan_log}.names"
+    fi
+    if [ -s "$plan_log" ]; then
+        echo "Every planned move and duplicate: $plan_log"
+        echo "Examples (first 5):"
+        head -5 "$plan_log" | sed 's/^/  /'
+    else
+        echo "Nothing would be moved or removed."
+    fi
+    echo "Nothing was changed. Run again with --task=move or --task=copy to apply."
+}
+
 # Process files (copy or move), sequentially or with $JOBS parallel workers
 process_files() {
     local exif_data="$1"
@@ -1707,6 +1847,8 @@ process_files() {
         echo "Copying files..."
     elif [ "$task" = "move" ]; then
         echo "Moving files..."
+    elif [ "$task" = "plan" ]; then
+        echo "Planning changes (preview - nothing is changed)..."
     else
         return 0
     fi
@@ -1718,6 +1860,7 @@ process_files() {
     local removed_log="$log_subdir/log_removed_duplicates.log"
     local exif_log="$log_subdir/log_exif_updates.log"
     rm -f "$skipped_log" "$processed_log" "$failed_log" "$removed_log" "$exif_log"
+    rm -f "$log_subdir/log_planned_changes.log" "$log_subdir/log_planned_changes.log.names"
 
     local status_file
     status_file=$(mktemp)
@@ -1755,6 +1898,12 @@ process_files() {
         wait_with_progress "$total" "$work" 'proc_*.status' "${pids[@]}"
         cat "$work"/proc_*.status > "$status_file"
         rm -rf "$work"
+    fi
+
+    if [ "$task" = "plan" ]; then
+        show_plan_summary "$status_file" "$log_subdir/log_planned_changes.log"
+        rm -f "$status_file"
+        return 0
     fi
 
     local copied moved skipped in_place removed failed

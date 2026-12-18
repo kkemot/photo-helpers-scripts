@@ -225,6 +225,43 @@ Only archive files with the same content (MD5) as a video in the source are
 renamed; nothing is deleted or overwritten, other archive videos (e.g. from
 cameras that store local time) are not touched, and running it again is safe.
 
+Archive files whose source is gone (older imports) are fixed by organizing the
+archive in place with the same script. Do it a folder at a time: the preview
+lists every planned change, `--task=move` applies it.
+
+```bash
+# preview for one year: logs/<date>/log_planned_changes.log, changes nothing
+./manage_images.sh /path/to/archive/2014 /path/to/archive
+
+# apply
+./manage_images.sh --task=move /path/to/archive/2014 /path/to/archive
+```
+
+Files already at their correct name stay untouched. A file whose identical copy
+(same MD5) already has the correct name is a duplicate: `--task=move` deletes
+it, the preview lists it as `DUPLICATE` together with the copy that stays.
+
+### Video time (UTC or local)
+
+QuickTime videos (MP4/MOV) store their date in UTC by the spec, and phones do
+so. Many cameras store local time instead. For each video the script keeps
+the stored time as local time when the camera maker is known to store local
+time (Nikon, Canon, Sony, Panasonic, Olympus, Fujifilm, ...) or when the
+file's own modification time matches the stored value read as local time;
+otherwise it converts from UTC. The statistics show the rule applied per file
+(`CreateDate (UTC)` / `CreateDate (local)`).
+
+### Preview (dry-run)
+
+Without `--task` nothing is changed. The preview shows a table of what
+`--task=move` / `--task=copy` would do, photos and videos separately (move or
+rename, duplicate of a file in the target, already in place, damaged, no
+date), and lists every planned move and duplicate in
+`logs/<date>/log_planned_changes.log`.
+Files without an EXIF date get the date from their name written to EXIF
+first; they are listed as `DATE FROM NAME`, because only after that write can
+such a file turn out identical to one already in the target.
+
 ## Options
 
 ### manage_images.sh

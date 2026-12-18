@@ -560,6 +560,72 @@ test_rw2_raw() {
     assert_eq "$(count_files "$d/src")" "0" "nothing left in source"
 }
 
+test_video_time_zone_rule() {
+    section "video time: UTC from phones converted, local time from cameras kept"
+    local d="$WORK/vzone" t
+    t=$(date -u -d "2014-07-11 11:14:20" +%s)
+    # phone: stores UTC; file time (kept from the original) = the real moment
+    make_mp4 "$d/src/phone.mp4" "$t"; touch -d "@$((t + 1))" "$d/src/phone.mp4"
+    # local-time device without Make: file time = stored value read as local (UTC+2)
+    make_mp4 "$d/src/oldphone.mp4" "$((t + 30))"; touch -d "@$((t + 30 - 7200 + 1))" "$d/src/oldphone.mp4"
+    # camera maker known to store local time; file time gives no hint
+    make_mp4 "$d/src/camera.mp4" "$((t + 60))"
+    "$EXIFTOOL" -q -q -overwrite_original -Make=NIKON "$d/src/camera.mp4"
+    touch -d "2026-01-01 12:00:00" "$d/src/camera.mp4"
+    # no evidence at all (copied file): UTC, as the QuickTime spec says
+    make_mp4 "$d/src/copied.mp4" "$((t + 120))"; touch -d "2026-01-01 12:00:00" "$d/src/copied.mp4"
+
+    TZ="UTC-2" run_manage --task=copy "$d/src" "$d/out"
+    assert_exists "$d/out/2014/07/11/VID_20140711_131420.mp4" "phone video: UTC converted to local"
+    assert_exists "$d/out/2014/07/11/VID_20140711_111450.mp4" "file time shows local time: kept"
+    assert_exists "$d/out/2014/07/11/VID_20140711_111520.mp4" "camera maker (NIKON): local time kept"
+    assert_exists "$d/out/2014/07/11/VID_20140711_131620.mp4" "no evidence: UTC converted"
+}
+
+test_kept_copy_name_and_name_date() {
+    section "duplicate log names the real kept copy; preview marks dates taken from file names"
+    local d="$WORK/keptname" log rlog
+    make_jpeg "$d/arch/2008/03/30/IMG_20080330_110306.JPG" "2008:03:30 11:03:06"
+    cp -p "$d/arch/2008/03/30/IMG_20080330_110306.JPG" "$d/arch/2008/03/30/IMG_20080330_110306_6.JPG"
+    make_jpeg "$d/arch/2026/03/30/IMG_20260330_183657_7.jpg"      # no EXIF date: date from the name
+
+    run_manage "$d/arch" "$d/arch"
+    log=$(ls -t "$WORK"/logs/logs/*/log_planned_changes.log 2>/dev/null | head -1)
+    assert_eq "$(grep -c '^DATE FROM NAME \[photo\].*IMG_20260330_183657_7.jpg' "$log" 2>/dev/null)" "1" "preview lists the file whose date comes from its name"
+    assert_eq "$(grep -c 'Date from file name:  1 files' "$WORK/last_run.log")" "1" "preview summary counts dates from file names"
+    assert_eq "$(ls "$(dirname "$log")" | grep -c '\.names$')" "0" "no helper file left in the log folder"
+
+    run_manage --task=move "$d/arch" "$d/arch"
+    rlog=$(ls -t "$WORK"/logs/logs/*/log_removed_duplicates.log 2>/dev/null | head -1)
+    assert_eq "$(grep -c 'IMG_20080330_110306_6.JPG (MD5 duplicate already exists: .*/IMG_20080330_110306.JPG)' "$rlog" 2>/dev/null)" "1" "removed-duplicate log names the kept copy as it is on disk"
+    assert_exists "$d/arch/2008/03/30/IMG_20080330_110306.JPG" "kept copy is there"
+}
+
+test_preview_plan() {
+    section "preview (dry-run) lists every planned move and duplicate, changes nothing"
+    local d="$WORK/plan" t log
+    t=$(date -u -d "2014-07-11 11:14:20" +%s)
+    # archive written by an old version: phone video named with UTC time
+    make_mp4 "$d/arch/2014/07/11/VID_20140711_111420.mp4" "$t"
+    touch -d "@$t" "$d/arch/2014/07/11/VID_20140711_111420.mp4"
+    # a photo already in place and an identical second copy of it
+    make_jpeg "$d/arch/2008/03/30/IMG_20080330_110306.jpg" "2008:03:30 11:03:06"
+    cp -p "$d/arch/2008/03/30/IMG_20080330_110306.jpg" "$d/arch/2008/03/30/IMG_20080330_110306_5.jpg"
+    local before; before=$(cd "$d/arch" && find . -type f | sort | md5sum)
+
+    TZ="UTC-2" run_manage "$d/arch" "$d/arch"
+    assert_eq "$(cd "$d/arch" && find . -type f | sort | md5sum)" "$before" "preview changes nothing"
+    log=$(ls -t "$WORK"/logs/logs/*/log_planned_changes.log 2>/dev/null | head -1)
+    assert_eq "$(grep -c '^MOVE \[video\].*VID_20140711_111420.mp4 -> .*/2014/07/11/VID_20140711_131420.mp4' "$log" 2>/dev/null)" "1" "planned rename of the UTC-named video listed"
+    assert_eq "$(grep -c '^DUPLICATE \[photo\].*IMG_20080330_110306_5.jpg (identical file: .*IMG_20080330_110306.jpg)' "$log" 2>/dev/null)" "1" "identical duplicate listed with the file that stays"
+    assert_eq "$(grep -c 'IMG_20080330_110306.jpg ->' "$log" 2>/dev/null)" "0" "file in place not listed"
+
+    TZ="UTC-2" run_manage --task=move "$d/arch" "$d/arch"
+    assert_exists "$d/arch/2014/07/11/VID_20140711_131420.mp4" "move does what the plan said (rename)"
+    assert_missing "$d/arch/2008/03/30/IMG_20080330_110306_5.jpg" "move does what the plan said (duplicate removed)"
+    assert_exists "$d/arch/2008/03/30/IMG_20080330_110306.jpg" "the identical copy stays"
+}
+
 test_staging_leftover() {
     section "leftover staging file of an interrupted run is ignored and removed"
     local d="$WORK/leftover"
@@ -1035,6 +1101,9 @@ test_damaged_files_held_back
 test_benign_warnings
 test_fix_video_times
 test_rw2_raw
+test_video_time_zone_rule
+test_preview_plan
+test_kept_copy_name_and_name_date
 test_staging_leftover
 test_pipe_in_names
 test_extension_case

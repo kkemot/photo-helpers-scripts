@@ -777,6 +777,26 @@ File extensions are matched case-insensitively:
 
 ## Version History
 
+### Version 3.7 (December 2026) — video time zones, full preview
+- **Fixed**: videos from cameras that store local time (e.g. Nikon, older
+  Samsung phones) were shifted by 1-2 hours: every QuickTime date was
+  converted from UTC. The stored time is now kept as local time when the
+  camera maker is known to store local time or when the file's modification
+  time matches it as local time; otherwise it is converted from UTC. The date
+  source shows the rule (`CreateDate (UTC)` / `CreateDate (local)`).
+- **New**: the preview (dry-run) decides for every file what `--task=move` /
+  `--task=copy` would do and prints counts for photos and videos (move or
+  rename, duplicate, already in place, damaged, no date); every planned move
+  and duplicate is listed in `log_planned_changes.log`.
+- The preview also lists files whose date comes from the file name
+  (`DATE FROM NAME`): the date is written to EXIF first, so such a file can
+  only then turn out identical to one in the target and count as a duplicate.
+- **Fixed**: the removed-duplicate and skipped logs named the kept copy with
+  the planned name (lower-case extension) instead of the file on disk.
+- Tests: time zone rule (phone, local-time device, camera maker, no
+  evidence), the preview plan matching the following move, and the kept-copy
+  name in the logs.
+
 ### Version 3.6 (December 2026) — fewer false "damaged" files
 - **Fixed**: photos and videos with harmless metadata warnings were held back
   as damaged: `[minor]` warnings, `Bad PrintIM size`, and unknown bytes after
