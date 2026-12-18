@@ -485,6 +485,47 @@ test_damaged_files_held_back() {
     assert_eq "$(count_files "$d/out2" -name '*.jpg')" "3" "--allow-damaged: damaged files processed"
 }
 
+test_benign_warnings() {
+    section "harmless ExifTool warnings do not hold a file back (PrintIM, trailer, [minor])"
+    local d="$WORK/benign" cfg="$WORK/benign/pim.cfg"
+    mkdir -p "$d/src"
+    # JPEG with a broken PrintIM block -> ExifTool: "Bad PrintIM size"
+    cat > "$cfg" <<'CFG'
+%Image::ExifTool::UserDefined = ( 'Image::ExifTool::Exif::Main' => { 0xc4a5 => { Name => 'RawPIM', Writable => 'undef', WriteGroup => 'IFD0', Binary => 1 } } );
+1;
+CFG
+    { printf 'PrintIM\x000300\x00\x00\x00\xff'; head -c 16 /dev/zero; } > "$d/pim.bin"
+    make_jpeg "$d/src/printim.jpg"
+    "$EXIFTOOL" -config "$cfg" -q -overwrite_original "-RawPIM<=$d/pim.bin" \
+        -DateTimeOriginal="2023:05:05 05:05:05" "$d/src/printim.jpg" >/dev/null 2>&1
+    assert_eq "$("$EXIFTOOL" -s3 -Warning "$d/src/printim.jpg")" "Bad PrintIM size" "fixture reproduces 'Bad PrintIM size'"
+
+    local t; t=$(date -u -d "2023-06-02 10:00:00" +%s)
+    # complete video + unknown bytes after it -> "Unknown trailer with truncated '...' data"
+    make_mp4 "$d/src/trailer.mp4" "$t"
+    { be32 4096; printf '\x09\xc0\x00\x00'; head -c 100 /dev/zero; } >> "$d/src/trailer.mp4"
+    # video whose media data is cut off -> "Unknown trailer with truncated 'mdat' data"
+    make_mp4 "$d/src/trailer_mdat.mp4" "$((t + 60))"
+    { be32 100000; printf 'mdat'; head -c 500 /dev/zero; } >> "$d/src/trailer_mdat.mp4"
+    # video cut off inside the media data -> "Truncated 'mdat' data"
+    make_mp4 "$d/cut_src.mp4" "$((t + 120))"
+    { head -c 20 "$d/cut_src.mp4"; be32 100000; printf 'mdat'; head -c 300 /dev/zero; } > "$d/src/cut.mp4"
+
+    run_manage --task=move "$d/src" "$d/out"
+    assert_exists "$d/out/2023/05/05/IMG_20230505_050505.jpg" "photo with 'Bad PrintIM size' moved"
+    assert_eq "$(count_files "$d/out" -name '*.mp4')" "1" "video with a harmless trailer moved"
+    assert_eq "$(count_files "$d/src")" "2" "videos with cut-off media data stay in source"
+    assert_exists "$d/src/trailer_mdat.mp4" "truncated 'mdat' trailer held back"
+    assert_exists "$d/src/cut.mp4" "truncated 'mdat' data held back"
+
+    # rules for warnings that have no simple fixture
+    local fn="$WORK/benign/fn.sh"
+    awk '/^is_benign_warning\(\) \{/,/^}/' "$SCRIPT_DIR/manage_images.sh" > "$fn"
+    assert_eq "$(bash -c ". '$fn'; is_benign_warning '[minor] Bad offset for MakerNotes SpecialMode' && echo benign")" "benign" "[minor] warning is harmless"
+    assert_eq "$(bash -c ". '$fn'; is_benign_warning 'Truncated '\''mdat'\'' data at offset 0x14' || echo damage")" "damage" "truncated media data is damage"
+    assert_eq "$(bash -c ". '$fn'; is_benign_warning 'JPEG format error' || echo damage")" "damage" "format error is damage"
+}
+
 test_staging_leftover() {
     section "leftover staging file of an interrupted run is ignored and removed"
     local d="$WORK/leftover"
@@ -957,6 +998,7 @@ test_unreadable_never_duplicate
 test_copy_verification
 test_no_overwrite_primitives
 test_damaged_files_held_back
+test_benign_warnings
 test_staging_leftover
 test_pipe_in_names
 test_extension_case

@@ -273,6 +273,12 @@ replace a photo that is already in the collection:
    at all (e.g. a ".jpg" that is really MP3 data or text, by MIME type) stay in
    the source and are listed in `log_damaged_files.log`. `--allow-damaged`
    turns this off.
+   Harmless warnings do not hold a file back, because the picture or video
+   data is intact: warnings ExifTool marks as `[minor]`, a broken Epson
+   PrintIM block (`Bad PrintIM size`, written by some cameras), and unknown
+   bytes after a complete video (`Unknown trailer with truncated '...'`). A
+   video whose media data is cut off (`Truncated 'mdat' data`, or an unknown
+   trailer that is a cut-off `'mdat'`) is still held back.
    Limits: ExifTool reads metadata, it does not decode the image. Flipped bits
    inside the picture data, or a file cut off near its very end, are not
    detected.
@@ -770,6 +776,15 @@ File extensions are matched case-insensitively:
 ---
 
 ## Version History
+
+### Version 3.6 (December 2026) — fewer false "damaged" files
+- **Fixed**: photos and videos with harmless metadata warnings were held back
+  as damaged: `[minor]` warnings, `Bad PrintIM size`, and unknown bytes after
+  a complete video. On a real 122 000-file archive this was about 490 of 697
+  "damaged" files. Videos with cut-off media data (`'mdat'`) are still held
+  back.
+- Tests: regression test with a real `Bad PrintIM size` JPEG and MP4 files
+  with a trailer and with cut-off media data.
 
 ### Version 3.5 (December 2026) — file names
 - **Fixed**: files with `|` in their name or folder failed (it was the field

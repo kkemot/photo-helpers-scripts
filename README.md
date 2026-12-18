@@ -219,7 +219,7 @@ LOG_DIR=/tmp/logs /path/to/scripts/manage_images.sh \
 | `--ignoreFile=P1,P2` | — | Skip files whose full path contains any of the given substrings (comma-separated, case-sensitive). Skipped files are not copied/moved and are listed in `log_ignored_files.log`. |
 | `--keepSourceTag` | off | Append a source label to the filename for known types (WhatsApp, Signal, Screenshot, etc.). Files with no matching rule stay plain `IMG_`/`VID_`. |
 | `--jobs=N\|auto` | auto | Number of parallel workers (`auto` = logical CPUs, Hyper-Threading included). Analysis is split into N chunks; copy/move work is split by target folder, so two workers never write into the same folder. Output is identical to `--jobs=1`. See [Performance](#performance). |
-| `--allow-damaged` | off | Also process files that ExifTool reports as damaged (empty, unreadable, format error, truncated, content not a photo/video). By default they stay in the source and are listed in `log_damaged_files.log`. |
+| `--allow-damaged` | off | Also process files that ExifTool reports as damaged (empty, unreadable, format error, truncated, content not a photo/video). Harmless warnings (`[minor]`, `Bad PrintIM size`, unknown bytes after a complete video) do not count as damage. By default they stay in the source and are listed in `log_damaged_files.log`. |
 | `--exif-read=batch\|single` | batch | `batch`: one ExifTool process reads many files (fast). `single`: one ExifTool process per file (previous behaviour, ~10x slower). |
 
 **Environment variables:**

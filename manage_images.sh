@@ -98,6 +98,22 @@ CHECK_DAMAGED="yes"
 # ExifTool warnings that mean the file itself is broken (case-insensitive ERE)
 DAMAGE_WARNING_RE='format error|truncat|corrupt|missing .*(eoi|data)|error reading|bad .*(offset|size|length)'
 
+# Warnings that match the pattern above but do NOT mean the photo or video is
+# broken - the picture/video data is intact:
+#   [minor] ...                  ExifTool marks the warning itself as minor
+#   ... PrintIM ...              Epson Print Image Matching block (print
+#                                settings in EXIF) with a bad size
+#   Unknown trailer with ...     extra bytes after the video data; still
+#                                damage when the trailer is a cut-off 'mdat'
+#                                (media data), i.e. the video is incomplete
+is_benign_warning() {
+    local w="${1,,}"
+    [[ "$w" == "[minor]"* ]] && return 0
+    [[ "$w" == *printim* ]] && return 0
+    [[ "$w" == "unknown trailer"* && "$w" != *"'mdat'"* ]] && return 0
+    return 1
+}
+
 # Field separator of the internal work files (analysis results, status).
 # ASCII "unit separator" (0x1F): unlike "|" it does not occur in file names.
 SEP=$'\x1f'
@@ -681,7 +697,8 @@ detect_damage() {
         DAMAGE_REASON="ExifTool could not read the file"
     elif [ -n "$EXIF_ERROR" ]; then
         DAMAGE_REASON="ExifTool error: $EXIF_ERROR"
-    elif [ -n "$EXIF_WARNING" ] && [[ "${EXIF_WARNING,,}" =~ $DAMAGE_WARNING_RE ]]; then
+    elif [ -n "$EXIF_WARNING" ] && [[ "${EXIF_WARNING,,}" =~ $DAMAGE_WARNING_RE ]] \
+         && ! is_benign_warning "$EXIF_WARNING"; then
         DAMAGE_REASON="ExifTool warning: $EXIF_WARNING"
     elif [ -n "$EXIF_MIME" ] && [[ "$EXIF_MIME" != image/* && "$EXIF_MIME" != video/* ]]; then
         # e.g. a broken ".jpg" whose bytes look like MP3 or text
