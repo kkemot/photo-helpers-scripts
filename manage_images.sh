@@ -1940,10 +1940,30 @@ process_files() {
     if [ $removed -gt 0 ]; then
         printf "  Removed duplicates:   %5d files (%.1f%%) - sources deleted\n" "$removed" "$(awk "BEGIN {printf \"%.1f\", $removed * 100 / $total}")"
     fi
-    if [ $failed -gt 0 ]; then
-        printf "  Errors:                %5d files (%.1f%%)\n" "$failed" "$(awk "BEGIN {printf \"%.1f\", $failed * 100 / $total}")"
+    # Failed files by kind: damaged (held back in the source), no date, other errors
+    local damaged_p damaged_v nodate other
+    damaged_p=$(awk -F"$SEP" '$2=="FAILED" && $5=="damaged" && $4!="video"' "$status_file" | wc -l)
+    damaged_v=$(awk -F"$SEP" '$2=="FAILED" && $5=="damaged" && $4=="video"' "$status_file" | wc -l)
+    nodate=$(awk -F"$SEP" '$2=="FAILED" && $5=="nodate"' "$status_file" | wc -l)
+    other=$((failed - damaged_p - damaged_v - nodate))
+    if [ $((damaged_p + damaged_v)) -gt 0 ]; then
+        printf "  Damaged (held back):  %5d files (%d photos, %d videos) - NOT copied/moved, left in source\n" \
+            "$((damaged_p + damaged_v))" "$damaged_p" "$damaged_v"
+    fi
+    if [ $nodate -gt 0 ]; then
+        printf "  No date:              %5d files - left in source\n" "$nodate"
+    fi
+    if [ $other -gt 0 ]; then
+        printf "  Errors:               %5d files (%.1f%%)\n" "$other" "$(awk "BEGIN {printf \"%.1f\", $other * 100 / $total}")"
     fi
     echo "====================================="
+    local damaged_log="$log_subdir/log_damaged_files.log"
+    if [ $((damaged_p + damaged_v)) -gt 0 ] && [ -s "$damaged_log" ]; then
+        echo ""
+        echo "Damaged files by reason (full list: $damaged_log):"
+        sed 's/^DAMAGED: .* : //; s/at offset 0x[0-9a-fA-F]*/at offset .../' "$damaged_log" \
+            | sort | uniq -c | sort -rn | head -8 | sed 's/^ */  /'
+    fi
     
     # Information about log files - only show if any logs were created
     local has_logs=0
@@ -1959,6 +1979,7 @@ process_files() {
         [ -f "$removed_log" ] && echo "  Removed duplicates: $removed_log"
         [ -f "$processed_log" ] && echo "  Processed files:    $processed_log"
         [ -f "$failed_log" ] && echo "  Errors:             $failed_log"
+        [ -s "$log_subdir/log_damaged_files.log" ] && echo "  Damaged files:      $log_subdir/log_damaged_files.log"
         [ -f "$log_subdir/log_ignored_files.log" ] && echo "  Ignored (pattern):  $log_subdir/log_ignored_files.log"
     fi
     
@@ -1971,10 +1992,18 @@ process_files() {
         done
     fi
     
-    if [ $failed -gt 0 ]; then
+    if [ $((damaged_p + damaged_v)) -gt 0 ]; then
+        echo ""
+        echo "Damaged files (first 5):"
+        awk -F"$SEP" '$2=="FAILED" && $5=="damaged"' "$status_file" | head -5 | while IFS="$SEP" read -r file status reason _rest; do
+            printf "  %s : %s\n" "$file" "${reason#Damaged: }"
+        done
+    fi
+
+    if [ $((nodate + other)) -gt 0 ]; then
         echo ""
         echo "Error examples (first 5):"
-        grep -F "${SEP}FAILED${SEP}" "$status_file" | head -5 | while IFS="$SEP" read -r file status reason; do
+        awk -F"$SEP" '$2=="FAILED" && $5!="damaged"' "$status_file" | head -5 | while IFS="$SEP" read -r file status reason _rest; do
             printf "  %-30s : %s\n" "${file##*/}" "$reason"
         done
     fi

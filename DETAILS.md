@@ -791,6 +791,14 @@ File extensions are matched case-insensitively:
 - The preview also lists files whose date comes from the file name
   (`DATE FROM NAME`): the date is written to EXIF first, so such a file can
   only then turn out identical to one in the target and count as a duplicate.
+- The copy/move summary shows damaged files on their own line (photos and
+  videos, "NOT copied/moved, left in source"), their reasons with counts,
+  the first 5 with full paths and the path of `log_damaged_files.log`;
+  "Errors" counts only other failures.
+- **New**: `extract_damaged.sh` moves damaged files out of the archive to a
+  separate folder (same relative path), with a report (size, MD5, kind of
+  damage) and a preview by default. Detection is done by `manage_images.sh`;
+  restoring is `manage_images.sh --task=move --allow-damaged`.
 - **Fixed**: the removed-duplicate and skipped logs named the kept copy with
   the planned name (lower-case extension) instead of the file on disk.
 - Tests: time zone rule (phone, local-time device, camera maker, no

@@ -6,10 +6,12 @@ Designed to improve photo and video organization by automating directory structu
 
 ## Overview
 
-This toolkit contains two complementary utilities:
+This toolkit contains these utilities:
 
 1. **manage_images.sh** - Organizes photo and video files into a YYYY/MM/DD directory structure
 2. **remove_empty_dirs.sh** - Cleans up empty directories left after file organization
+3. **extract_damaged.sh** - Moves damaged files out of an archive into a separate folder, with a report
+4. **fix_video_times.sh** - One-off fix of videos archived by versions before 3.2 with UTC time in the name
 
 For detailed information on how each script works, functionality, and troubleshooting, see [DETAILS.md](DETAILS.md).
 
@@ -262,6 +264,34 @@ Files without an EXIF date get the date from their name written to EXIF
 first; they are listed as `DATE FROM NAME`, because only after that write can
 such a file turn out identical to one already in the target.
 
+### Moving damaged files out of the archive
+
+`extract_damaged.sh` scans the whole archive (damage is detected by
+`manage_images.sh` itself, so both scripts always agree) and moves damaged
+files (empty, all zeros, truncated, format errors) to a folder **outside**
+the archive, keeping their `YYYY/MM/DD` path. The report
+`DAMAGED_DIR/extract_<date>.log` lists every file with size, MD5 and kind of
+damage, and a summary by kind.
+
+```bash
+# preview: lists what would be moved, changes nothing
+./extract_damaged.sh /path/to/archive /path/to/DAMAGED
+
+# move the damaged files out
+./extract_damaged.sh --apply /path/to/archive /path/to/DAMAGED
+
+# reuse the damage list of a recent preview instead of scanning again
+./extract_damaged.sh --apply --from-log=logs/<date>/log_damaged_files.log /path/to/archive /path/to/DAMAGED
+```
+
+A file is moved only after its copy in DAMAGED is verified (MD5); files
+changed after the scan are left alone. To put files back (e.g. after a
+mistake) use the ordinary move:
+
+```bash
+./manage_images.sh --task=move --allow-damaged /path/to/DAMAGED /path/to/archive
+```
+
 ## Options
 
 ### manage_images.sh
@@ -341,7 +371,7 @@ Videos: mp4, mov, avi, mkv, wmv, flv, webm, m4v, mpg, mpeg, 3gp, mts, m2ts
 - Generates execution status report (status.log) with timing information
 - Duplicate detection based on MD5 checksums (never overwrites — collisions get `_1`, `_2`, ... suffixes; identical MD5s are skipped)
 - New file names always use a lower-case extension; an existing `IMG_x.JPG` counts as the same name as `IMG_x.jpg` (no duplicates across extension case)
-- Copy safety: every copy is verified (MD5) before it gets its final name, a move deletes the source only after a verified copy, existing files are never overwritten (hard link / `mv -n`), damaged or unreadable files stay in the source (`log_damaged_files.log`). Details: [DETAILS.md → Copy Safety](DETAILS.md#copy-safety)
+- Copy safety: every copy is verified (MD5) before it gets its final name, a move deletes the source only after a verified copy, existing files are never overwritten (hard link / `mv -n`), damaged or unreadable files stay in the source, are listed in `log_damaged_files.log` and shown separately in the summary (count, reasons, examples). Details: [DETAILS.md → Copy Safety](DETAILS.md#copy-safety)
 - Automatic EXIF date fallback hierarchy with validation
 - Detailed logging of all operations (copies, moves, skipped files, errors)
 - File path pattern filtering (`--ignoreFile`) to skip screenshots, screen captures, etc.

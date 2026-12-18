@@ -601,6 +601,63 @@ test_kept_copy_name_and_name_date() {
     assert_exists "$d/arch/2008/03/30/IMG_20080330_110306.JPG" "kept copy is there"
 }
 
+test_damaged_in_summary() {
+    section "copy/move summary reports damaged files separately, with reasons and the log"
+    local d="$WORK/dmgsum"
+    make_jpeg "$d/src/IMG_20200101_120000.jpg" "2020:01:01 12:00:00"
+    mkdir -p "$d/src"; head -c 4096 /dev/zero > "$d/src/IMG_20200101_120001.jpg"
+    : > "$d/src/VID_20200101_120002.mp4"
+    run_manage --task=copy "$d/src" "$d/dst"
+    assert_eq "$(grep -c 'Damaged (held back):  *2 files (1 photos, 1 videos)' "$WORK/last_run.log")" "1" "summary counts damaged photos and videos"
+    assert_eq "$(grep -c '^  1 ExifTool error: Entire file is binary zeros' "$WORK/last_run.log")" "1" "summary shows the damage reason"
+    assert_eq "$(grep -c '  Damaged files: .*log_damaged_files.log' "$WORK/last_run.log")" "1" "summary names the damaged-files log"
+    assert_eq "$(grep -cE '^  Errors: +[0-9]+ files' "$WORK/last_run.log")" "0" "damaged files are not counted as other errors"
+    assert_eq "$(grep -c 'IMG_20200101_120001.jpg : ExifTool error: Entire file is binary zeros$' "$WORK/last_run.log")" "1" "damaged example shows full path and reason"
+    assert_eq "$(count_files "$d/dst")" "1" "only the good photo copied"
+}
+
+test_extract_damaged() {
+    section "extract_damaged.sh: preview, extraction outside the archive, report, restore by manage_images.sh"
+    local d="$WORK/extract" before rep
+    mkdir -p "$d/arch/2021/06/07" "$d/arch/2016/06/07"
+    head -c 4096 /dev/zero > "$d/arch/2021/06/07/IMG_20210607_211935.jpg"
+    : > "$d/arch/2016/06/07/VID_20160607_193630.mp4"
+    make_jpeg "$d/arch/2021/06/07/IMG_20210607_211935_916093.jpg" "2021:06:07 21:19:35"
+    before=$(cd "$d/arch" && find . -type f | sort | md5sum)
+
+    (cd "$WORK" && "$SCRIPT_DIR/extract_damaged.sh" "$d/arch" "$d/arch/dmg" > "$WORK/last_run.log" 2>&1)
+    assert_eq "$?" "1" "damaged folder inside the archive is refused"
+
+    (cd "$WORK" && "$SCRIPT_DIR/extract_damaged.sh" --jobs=1 "$d/arch" "$d/dmg" > "$WORK/last_run.log" 2>&1)
+    assert_eq "$(cd "$d/arch" && find . -type f | sort | md5sum)" "$before" "preview moves nothing"
+    assert_eq "$(grep -c 'Would extract: 2 files' "$WORK/last_run.log")" "1" "preview counts damaged files"
+    assert_eq "$(count_files "$d/dmg")" "0" "preview puts nothing in the damaged folder"
+
+    (cd "$WORK" && "$SCRIPT_DIR/extract_damaged.sh" --apply --jobs=1 "$d/arch" "$d/dmg" > "$WORK/last_run.log" 2>&1)
+    assert_exists "$d/dmg/2021/06/07/IMG_20210607_211935.jpg" "zero-filled photo moved out, same relative path"
+    assert_exists "$d/dmg/2016/06/07/VID_20160607_193630.mp4" "empty video moved out"
+    assert_missing "$d/arch/2021/06/07/IMG_20210607_211935.jpg" "damaged photo gone from the archive"
+    assert_exists "$d/arch/2021/06/07/IMG_20210607_211935_916093.jpg" "good photo stays"
+    rep=$(ls "$d"/dmg/extract_*.log 2>/dev/null | head -1)
+    assert_eq "$(grep -c '^EXTRACTED | photo | 4096 | 620f0b67a91f7f74151bc5be745b7110 | ExifTool error: Entire file is binary zeros' "$rep" 2>/dev/null)" "1" "report has size, MD5 and kind of damage"
+    assert_eq "$(grep -c '1 Empty file (0 bytes)' "$rep" 2>/dev/null)" "1" "report summary by kind of damage"
+
+    # an earlier damage list must not move a file that was replaced since
+    mkdir -p "$d/arch2/2020/01/01"; head -c 100 /dev/zero > "$d/arch2/2020/01/01/IMG_20200101_120000.jpg"
+    (cd "$WORK" && "$SCRIPT_DIR/extract_damaged.sh" --jobs=1 "$d/arch2" "$d/dmg2" > /dev/null 2>&1)
+    local list; list=$(ls -t "$WORK"/logs/extract_damaged_*/scan/logs/*/log_damaged_files.log | head -1)
+    sleep 1; make_jpeg "$d/arch2/2020/01/01/IMG_20200101_120000.jpg" "2020:01:01 12:00:00"
+    (cd "$WORK" && "$SCRIPT_DIR/extract_damaged.sh" --apply --from-log="$list" "$d/arch2" "$d/dmg2" > "$WORK/last_run.log" 2>&1)
+    assert_exists "$d/arch2/2020/01/01/IMG_20200101_120000.jpg" "file changed after the scan is left alone"
+    assert_eq "$(grep -c 'Skipped: *1 files' "$WORK/last_run.log")" "1" "changed file reported as skipped"
+
+    # putting back: the ordinary move with --allow-damaged
+    run_manage --task=move --allow-damaged "$d/dmg" "$d/arch"
+    assert_exists "$d/arch/2021/06/07/IMG_20210607_211935.jpg" "restore puts the photo back"
+    assert_exists "$d/arch/2016/06/07/VID_20160607_193630.mp4" "restore puts the video back"
+    assert_eq "$(find "$d/dmg" -type f ! -name 'extract_*.log' | wc -l)" "0" "nothing left to restore"
+}
+
 test_preview_plan() {
     section "preview (dry-run) lists every planned move and duplicate, changes nothing"
     local d="$WORK/plan" t log
@@ -1104,6 +1161,8 @@ test_rw2_raw
 test_video_time_zone_rule
 test_preview_plan
 test_kept_copy_name_and_name_date
+test_damaged_in_summary
+test_extract_damaged
 test_staging_leftover
 test_pipe_in_names
 test_extension_case
