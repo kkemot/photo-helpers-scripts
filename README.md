@@ -13,6 +13,117 @@ This toolkit contains two complementary utilities:
 
 For detailed information on how each script works, functionality, and troubleshooting, see [DETAILS.md](DETAILS.md).
 
+## How It Works
+
+```text
+Source folder  →  1. Scan  →  2. Analyze (find dates)  →  3. Copy / move  →  YYYY/MM/DD/
+```
+
+```mermaid
+flowchart LR
+    SRC[("📁 Source folder<br/>photos and videos")]
+    SCAN["<b>1. Scan</b><br/>finds photos and videos<br/>skips thumbnails and --ignoreFile"]
+    ANALYZE["<b>2. Analyze</b><br/>finds the date of every file"]
+    MODE{"--task?"}
+    REPORT["<b>Dry-run report</b><br/>shows the plan<br/>nothing is changed"]
+    PROC["<b>3. Copy or move</b><br/>verified, never overwrites"]
+    OUT[("📁 Organized folder<br/>2023/10/15/IMG_20231015_143022.jpg")]
+    LOGS["📄 Logs<br/>what happened to each file and why"]
+
+    SRC --> SCAN --> ANALYZE --> MODE
+    MODE -- "not given (default)" --> REPORT
+    MODE -- "copy / move" --> PROC --> OUT
+    ANALYZE -. "damaged, no date" .-> LOGS
+    PROC -. "copied, duplicates, errors" .-> LOGS
+
+    classDef step fill:#e7f1ff,stroke:#3b82f6,color:#111
+    classDef safe fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef store fill:#f3f4f6,stroke:#6b7280,color:#111
+    class SCAN,ANALYZE,PROC step
+    class REPORT safe
+    class SRC,OUT,LOGS store
+```
+
+Without `--task` the script only analyzes and prints a report — **nothing is
+changed**. Run it like that first.
+
+### Step 2 — how the date of a file is found
+
+The first source that gives a valid date wins (a real calendar date, not
+before `--min-year`, not in the future):
+
+```mermaid
+flowchart TD
+    F(["Photo or video"]) --> D{"Readable and<br/>not damaged?"}
+    D -- "no" --> HOLD["⛔ <b>Held back</b><br/>stays in the source<br/>log_damaged_files.log"]
+    D -- "yes" --> E{"Date in the photo/video metadata?<br/><small>DateTimeOriginal → CreateDate →<br/>MediaCreateDate → TrackCreateDate → ModifyDate</small>"}
+    E -- "yes" --> OK
+    E -- "no" --> N{"Date in the file name?<br/><small>IMG_20231015_143022.jpg, FB_IMG_…,<br/>signal-2023-10-15-…, IMG-20231015-WA…</small>"}
+    N -- "yes" --> OKN["✅ <b>Date from the file name</b><br/>also written into EXIF of the copy"]
+    N -- "no" --> X{"XMP sidecar<br/>with a date?"}
+    X -- "yes" --> OK
+    X -- "no" --> P{"Date in the folder path?<br/><small>…/2023/10/15/…</small>"}
+    P -- "yes" --> OK
+    P -- "no" --> M{"File date allowed?<br/><small>default yes,<br/>off with --no-fallback-date</small>"}
+    M -- "yes" --> OKM["⚠️ <b>File modification date</b><br/>least reliable, noted in the log"]
+    M -- "no" --> NONE["⛔ <b>No date</b><br/>stays in the source<br/>log_rejected_dates.log"]
+    OK["✅ <b>Date found</b>"] --> PATH
+    OKN --> PATH
+    OKM --> PATH
+    PATH[["<b>Target</b><br/>YYYY/MM/DD/IMG_YYYYMMDD_HHMMSS.jpg<br/><small>VID_ for videos, extension in lower case</small>"]]
+
+    classDef good fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef warn fill:#fef9c3,stroke:#ca8a04,color:#111
+    classDef bad fill:#fee2e2,stroke:#dc2626,color:#111
+    classDef target fill:#e7f1ff,stroke:#3b82f6,color:#111
+    class OK,OKN good
+    class OKM warn
+    class HOLD,NONE bad
+    class PATH target
+```
+
+### Step 3 — how a file is copied or moved safely
+
+```mermaid
+flowchart TD
+    START(["File with a date<br/>target 2023/10/15/IMG_20231015_143022.jpg"]) --> SAME{"Is this file<br/>already exactly there?"}
+    SAME -- "yes" --> INPLACE["✅ <b>Already in place</b><br/>left untouched"]
+    SAME -- "no" --> STAGE["Copy to a hidden temporary file<br/>next to the target"]
+    STAGE --> VERIFY{"Is the copy identical<br/>to the original?<br/><small>MD5 checksum</small>"}
+    VERIFY -- "no" --> FAIL["⛔ <b>Error</b><br/>temporary file removed<br/>original kept"]
+    VERIFY -- "yes" --> FN{"Date taken from<br/>the file name?"}
+    FN -- "yes" --> EXIF["Write the date into EXIF<br/>of the copy<br/><small>the original is never modified</small>"]
+    FN -- "no" --> NAME
+    EXIF --> NAME{"Is the target name taken?<br/><small>IMG_x.jpg or IMG_x.JPG</small>"}
+    NAME -- "yes, same photo" --> DUP["♻️ <b>Duplicate</b><br/>not stored again"]
+    NAME -- "yes, another photo" --> NEXT["Use the next name<br/>IMG_x_1.jpg, IMG_x_2.jpg …"]
+    NEXT --> NAME
+    NAME -- "no" --> PLACE["Give the copy its final name<br/><small>can never overwrite a file</small>"]
+    PLACE --> T1{"--task"}
+    T1 -- "copy" --> COPIED["✅ <b>Copied</b><br/>original stays"]
+    T1 -- "move" --> MOVED["✅ <b>Moved</b><br/>original deleted only now"]
+    DUP --> T2{"--task"}
+    T2 -- "copy" --> KEEP["original stays"]
+    T2 -- "move" --> DEL["original deleted<br/><small>an identical copy is already<br/>in the collection</small>"]
+
+    classDef good fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef bad fill:#fee2e2,stroke:#dc2626,color:#111
+    classDef info fill:#e7f1ff,stroke:#3b82f6,color:#111
+    class INPLACE,COPIED,MOVED good
+    class FAIL bad
+    class DUP info
+```
+
+- **Nothing is ever overwritten.** Two different photos taken in the same
+  second are both kept (`IMG_x.jpg`, `IMG_x_1.jpg`).
+- **The original is deleted (move) only after its copy was verified**, or when
+  an identical copy is already in the collection.
+- A move within the same disk is a quick rename instead of copy + verify; the
+  name and duplicate checks are the same.
+- With `--jobs` several files are processed at once; the result is identical.
+
+Details: [DETAILS.md → Copy Safety](DETAILS.md#copy-safety).
+
 ## Quick Start
 
 ### Installation

@@ -98,6 +98,9 @@ LOG_DIR=/var/log/photos ./manage_images.sh --task=move \
 
 ### Date Source Priority
 
+> Diagrams of the whole process (date lookup and safe copy/move) are in
+> [README → How It Works](README.md#how-it-works).
+
 The script attempts to extract dates from multiple sources in this order:
 
 1. DateTimeOriginal (most reliable - original photo capture time)
