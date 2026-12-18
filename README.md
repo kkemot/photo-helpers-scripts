@@ -107,6 +107,8 @@ LOG_DIR=/tmp/logs /path/to/scripts/manage_images.sh \
 | `--no-fallback-date` | off | Don't use system file modification date when EXIF is missing |
 | `--ignoreFile=P1,P2` | — | Skip files whose full path contains any of the given substrings (comma-separated, case-sensitive). Skipped files are not copied/moved and are listed in `log_ignored_files.log`. |
 | `--keepSourceTag` | off | Append a source label to the filename for known types (WhatsApp, Signal, Screenshot, etc.). Files with no matching rule stay plain `IMG_`/`VID_`. |
+| `--jobs=N\|auto` | auto | Number of parallel workers (`auto` = logical CPUs, Hyper-Threading included). Analysis is split into N chunks; copy/move work is split by target folder, so two workers never write into the same folder. Output is identical to `--jobs=1`. See [Performance](#performance). |
+| `--exif-read=batch\|single` | batch | `batch`: one ExifTool process reads many files (fast). `single`: one ExifTool process per file (previous behaviour, ~10x slower). |
 
 **Environment variables:**
 
@@ -200,6 +202,41 @@ bash /volume1/scripts/manage_images.sh --task=move --limit=20000 /volume1/IMPORT
 
 Then schedule this script to run periodically (e.g., daily, weekly) via Synology's Task Scheduler.
 
+## Performance
+
+Measured with `./test_regressions.sh --bench-only --bench-files=1000
+--bench-configs=...` on 1000 files (500 EXIF photos, 300 filename-dated,
+200 videos, 200 MB), Intel i7-8850H in WSL2: **3 physical cores × 2 threads =
+6 logical CPUs**. Output was identical in every configuration.
+
+| `--jobs` | Analysis | Copy | Copy files/s | Speedup vs `--jobs=1` |
+|---|---|---|---|---|
+| 1 | 5.0 s | 14.2 s | 70 | 1.0x |
+| 2 | 3.3 s | 8.0 s | 126 | 1.8x |
+| 3 (= physical cores) | 2.3 s | 6.0 s | 167 | 2.4x |
+| 4 | 1.9 s | 5.5 s | 182 | 2.6x |
+| **6 (= logical CPUs, `auto`)** | **1.8 s** | **4.5 s** | **222** | **3.2x** |
+| 12 (2× logical CPUs) | 2.1 s | 5.0 s | 202 | 2.9x |
+
+For comparison, version 3.2 (one ExifTool process per file) needed 3 min 20 s
+for the analysis and 7 min 52 s for the copy of the same 1000 files.
+
+What to expect:
+
+- **Up to the number of physical cores** the gain is close to linear
+  (2 jobs ≈ 1.8x, 3 jobs ≈ 2.4x).
+- **Hyper-Threading / SMT** (2 threads per core) adds a further ~25-35% here
+  (3 → 6 jobs), not another 2x: two threads share one core's execution units.
+  The work is a mix of CPU (Perl/ExifTool, MD5, bash) and waiting for the
+  disk, so the second thread can use the time the first one waits.
+- **More jobs than logical CPUs** makes it slower (12 jobs < 6 jobs) because
+  of context switching. This is why `auto` uses the logical CPU count.
+- **Slow disks** (HDD, network share, NAS) become the limit sooner; then 2-4
+  jobs give most of the gain. Measure on the target machine with the command
+  above. On a NAS that also serves files, `--jobs=1` or `--jobs=2` keeps it
+  responsive.
+- Small runs (tens of files) gain little: starting the workers costs ~0.1 s.
+
 ## Testing
 
 ### Regression tests (fast, run these first)
@@ -253,9 +290,19 @@ times for 1 000 / 10 000 / 50 000 files.
 ./test_regressions.sh --bench-files=500 --bench-video-mb=5 --min-rate=2 --bench-csv=bench.csv
 ```
 
-Example (laptop, WSL2, 200 files): analysis 5.9 files/s, copy 3.7 files/s;
-~56% of the analysis time is ExifTool startup (one process per file), so the
-disk is not the bottleneck.
+`--bench-configs` compares execution modes on the same corpus and prints a
+table (time, files/s, speedup, and whether the output is identical):
+
+```bash
+./test_regressions.sh --bench-only --bench-files=1000 \
+    --bench-configs=single:1,batch:1,batch:4,batch:6
+```
+
+Run the whole regression suite in parallel mode:
+
+```bash
+./test_regressions.sh --jobs=4
+```
 
 ### Integration smoke test
 

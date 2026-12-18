@@ -80,6 +80,16 @@ SOURCE_TAG_RULES=(
 # Whether to append source tag to generated filename (set by --keepSourceTag)
 KEEP_SOURCE_TAG="no"
 
+# Number of parallel workers (--jobs=N | --jobs=auto). 1 = sequential.
+# Default "auto" = number of logical CPUs reported by nproc (capped at 64).
+JOBS="auto"
+JOBS_LABEL=""
+
+# How EXIF is read (--exif-read=batch|single):
+#   batch  — one exiftool process per chunk of files (fast, default)
+#   single — one exiftool process per file (old behaviour, slow)
+EXIF_READ_MODE="batch"
+
 # Latest date accepted as valid (now + 1 day tolerance for clock/timezone skew).
 # Computed once; validate_date compares against it as a fixed-width string.
 MAX_VALID_DATE="$(date -d '+1 day' '+%Y-%m-%d %H:%M:%S')"
@@ -162,6 +172,14 @@ OPTIONS:
     --min-year=YYYY         Minimum year for EXIF dates (default: 1990)
     --ignoreFile=P1,P2      Skip files whose path contains any of the given substrings
                             (comma-separated, e.g. Screenshot_,Paint_)
+    --jobs=N|auto           Number of parallel workers (default: auto = number of
+                            logical CPUs, incl. Hyper-Threading). Analysis is split
+                            into N chunks; copy/move work is split by target folder,
+                            so workers never write into the same folder. Results are
+                            identical to --jobs=1. Use --jobs=1 to keep the machine
+                            free for other work (e.g. a NAS serving files).
+    --exif-read=MODE        batch (default): one exiftool process reads many files
+                            single: one exiftool process per file (old, slow)
     --keepSourceTag         Append a label to the filename for known source types.
                             Only files matching a defined rule receive a tag —
                             unrecognised files stay plain (IMG_.../VID_...).
@@ -551,15 +569,9 @@ generate_unique_path() {
 
 # Check if file is video
 is_video_file() {
-    local file="$1"
-    local ext=$(echo "${file##*.}" | tr '[:upper:]' '[:lower:]')
-    
-    for video_ext in $VIDEO_EXTENSIONS; do
-        if [ "$ext" = "$video_ext" ]; then
-            return 0
-        fi
-    done
-    return 1
+    local ext="${1##*.}"
+    ext="${ext,,}"
+    [[ " $VIDEO_EXTENSIONS " == *" $ext "* ]]
 }
 
 # Extract all relevant EXIF date/subsec tags in a SINGLE exiftool invocation.
@@ -580,27 +592,25 @@ is_video_file() {
 # The fallback hierarchy that consumes these values (DateTimeOriginal →
 # CreateDate → MediaCreateDate → TrackCreateDate → ModifyDate → filename →
 # XMP → directory path → FileModifyDate) is implemented in process_exif_data.
-extract_exif_dates() {
-    local file="$1"
-    local exif_line
+# Arguments shared by single-file and batch reads.
+# -T  : tab-separated single-line output, '-' for missing tags
+# -d  : format applied to date tags only (SubSec tags are unaffected)
+# -api QuickTimeUTC : QuickTime (MP4/MOV) CreateDate/MediaCreateDate/
+#       TrackCreateDate are stored in UTC by the spec; convert them to local
+#       time so videos land on the same day/hour as photos. No effect on
+#       EXIF tags of images.
+EXIF_READ_ARGS=(-T -api QuickTimeUTC -d "%Y:%m:%d %H:%M:%S")
+EXIF_DATE_TAGS=(-DateTimeOriginal -SubSecTimeOriginal
+    -CreateDate -SubSecTimeDigitized -SubSecTime
+    -MediaCreateDate -TrackCreateDate -ModifyDate)
 
-    # -T  : tab-separated single-line output, '-' for missing tags
-    # -d  : format applied to date tags only (SubSec tags are unaffected)
-    # -api QuickTimeUTC : QuickTime (MP4/MOV) CreateDate/MediaCreateDate/
-    #       TrackCreateDate are stored in UTC by the spec; convert them to local
-    #       time so videos land on the same day/hour as photos. No effect on
-    #       EXIF tags of images.
-    exif_line=$("$EXIFTOOL" -T -api QuickTimeUTC -d "%Y:%m:%d %H:%M:%S" \
-        -DateTimeOriginal -SubSecTimeOriginal \
-        -CreateDate -SubSecTimeDigitized -SubSecTime \
-        -MediaCreateDate -TrackCreateDate -ModifyDate \
-        "$file" 2>/dev/null)
-
+# Parse one tab-separated line of the 8 EXIF_DATE_TAGS into EXIF_* globals.
+set_exif_from_line() {
     IFS=$'\t' read -r \
         EXIF_DATETIME_ORIGINAL EXIF_SUBSEC_ORIG \
         EXIF_CREATE_DATE EXIF_SUBSEC_DIG EXIF_SUBSEC_TIME \
         EXIF_MEDIA_CREATE EXIF_TRACK_CREATE EXIF_MODIFY_DATE \
-        <<< "$exif_line"
+        <<< "$1"
 
     # Normalize exiftool's missing-value marker '-' to empty string so that
     # downstream `[ -n "$x" ]` checks behave correctly.
@@ -612,6 +622,83 @@ extract_exif_dates() {
     [ "$EXIF_MEDIA_CREATE"      = "-" ] && EXIF_MEDIA_CREATE=""
     [ "$EXIF_TRACK_CREATE"      = "-" ] && EXIF_TRACK_CREATE=""
     [ "$EXIF_MODIFY_DATE"       = "-" ] && EXIF_MODIFY_DATE=""
+    return 0
+}
+
+# Single-file mode (--exif-read=single): one exiftool process per file.
+extract_exif_dates() {
+    local exif_line
+    exif_line=$("$EXIFTOOL" "${EXIF_READ_ARGS[@]}" "${EXIF_DATE_TAGS[@]}" "$1" 2>/dev/null)
+    set_exif_from_line "$exif_line"
+}
+
+# Path as passed to exiftool in an argfile: relative paths get a "./" prefix
+# so a name starting with '-' or '#' is never read as an option/comment.
+# Repeated slashes are collapsed so lookups match exiftool's Directory value.
+# Result in REPLY (no subshell).
+exif_key() {
+    local p="$1"
+    case "$p" in /*|./*|../*) ;; *) p="./$p" ;; esac
+    while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done
+    REPLY="$p"
+}
+
+# analyze_chunk LIST OUT OUTPUT_DIR USE_FALLBACK MIN_YEAR REJECTED_LOG LOG_SUBDIR SHOW_PROGRESS
+# Analyzes the files in LIST and writes result lines to OUT (same order).
+# --exif-read=batch (default): ONE exiftool process reads all files of the
+# chunk, which removes the per-file Perl startup cost (~0.1-0.3 s per file).
+analyze_chunk() {
+    local list="$1" out="$2" output_dir="$3" use_fallback="$4" min_year="$5"
+    local rejected_log="$6" log_subdir="$7" show_progress="$8"
+    local total
+    total=$(wc -l < "$list")
+    : > "$out"
+    [ "$total" -eq 0 ] && return 0
+
+    local -A exif_map=()
+    local line
+    if [ "$EXIF_READ_MODE" = "batch" ]; then
+        local args tsv dir rest name
+        args=$(mktemp); tsv=$(mktemp)
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            exif_key "$line"; printf '%s\n' "$REPLY"
+        done < "$list" > "$args"
+        "$EXIFTOOL" "${EXIF_READ_ARGS[@]}" -Directory -FileName "${EXIF_DATE_TAGS[@]}" -@ "$args" > "$tsv" 2>/dev/null
+        while IFS= read -r line; do
+            dir="${line%%$'\t'*}"; rest="${line#*$'\t'}"
+            name="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
+            if [ "$dir" = "/" ]; then exif_key "/$name"; else exif_key "$dir/$name"; fi
+            exif_map["$REPLY"]="$rest"
+        done < "$tsv"
+        rm -f "$args" "$tsv"
+    fi
+
+    local current=0 last_percent=-1 percent file
+    while IFS= read -r file; do
+        [ -z "$file" ] && continue
+        current=$((current + 1))
+        if [ "$show_progress" = "yes" ]; then
+            percent=$((current * 100 / total))
+            # Show progress only when percentage changes
+            if [ "$percent" -ne "$last_percent" ]; then
+                printf "\rProcessing: %d/%d (%d%%)" "$current" "$total" "$percent"
+                last_percent="$percent"
+            fi
+        fi
+
+        if [ "$EXIF_READ_MODE" = "batch" ]; then
+            exif_key "$file"
+            set_exif_from_line "${exif_map[$REPLY]-}"
+        else
+            extract_exif_dates "$file"
+        fi
+
+        process_exif_data "$file" "$EXIF_DATETIME_ORIGINAL" "$EXIF_SUBSEC_ORIG" \
+            "$EXIF_CREATE_DATE" "$EXIF_SUBSEC_DIG" "$EXIF_SUBSEC_TIME" \
+            "$EXIF_MEDIA_CREATE" "$EXIF_TRACK_CREATE" "$EXIF_MODIFY_DATE" \
+            "$output_dir" "$out" "$use_fallback" "$min_year" "$rejected_log" "$log_subdir"
+    done < "$list"
 }
 
 # Generate proposed new path for file
@@ -629,14 +716,18 @@ generate_new_path() {
     output_dir="${output_dir%/}"
     
     # Parse date: 2006-12-25 11:30:31 or 2006-12-25 11:30:31.123
-    local year=$(echo "$date" | cut -d' ' -f1 | cut -d'-' -f1)
-    local month=$(echo "$date" | cut -d' ' -f1 | cut -d'-' -f2)
-    local day=$(echo "$date" | cut -d' ' -f1 | cut -d'-' -f3)
-    local time_part=$(echo "$date" | cut -d' ' -f2)
+    # (pure bash parameter expansion — no subprocesses per file)
+    local date_part="${date%% *}"
+    local time_part="${date#* }"
+    time_part="${time_part%% *}"
+    local year="${date_part%%-*}"
+    local month="${date_part#*-}"; month="${month%%-*}"
+    local day="${date_part##*-}"
     
     # Check if there are milliseconds (format: HH:MM:SS.sss)
-    local time=$(echo "$time_part" | cut -d'.' -f1 | tr -d ':')
-    local subsec=$(echo "$time_part" | cut -d'.' -f2 -s)
+    local time="${time_part%%.*}"; time="${time//:/}"
+    local subsec=""
+    [[ "$time_part" == *.* ]] && subsec="${time_part#*.}"
     
     # Determine prefix (IMG or VID)
     local prefix="IMG"
@@ -658,7 +749,8 @@ generate_new_path() {
     local tag_suffix=""
     [ -n "$tag" ] && tag_suffix="_${tag}"
     if [ -n "$subsec" ]; then
-        local subsec_padded=$(printf "%-3s" "$subsec" | tr ' ' '0')
+        local subsec_padded="$subsec"
+        while [ "${#subsec_padded}" -lt 3 ]; do subsec_padded+="0"; done
         new_filename="${prefix}_${year}${month}${day}_${time}_${subsec_padded}${tag_suffix}.${ext}"
     else
         new_filename="${prefix}_${year}${month}${day}_${time}${tag_suffix}.${ext}"
@@ -699,6 +791,8 @@ scan_files() {
     if [ "$KEEP_SOURCE_TAG" = "yes" ]; then
         echo "Keep source tag:   yes (source label appended to filename)"
     fi
+    echo "Parallel jobs:     $JOBS${JOBS_LABEL}"
+    echo "EXIF read mode:    $EXIF_READ_MODE"
     echo ""
     echo "Documentation: See README.md and DETAILS.md in script directory for more information"
     echo ""
@@ -774,7 +868,11 @@ scan_files() {
     rm -f "$temp_file" "$temp_file_limited" "$temp_exif"
 }
 
-# Analyzes EXIF dates for all files (one by one for accuracy)
+# Analyzes EXIF dates for all files.
+# With --jobs=N > 1 the list is split into N contiguous chunks analyzed in
+# parallel; results are concatenated in the original order, so the output is
+# identical to a sequential run. Analysis only reads files, so it is safe to
+# parallelize.
 analyze_exif_dates() {
     local file_list="$1"
     local output_file="$2"
@@ -782,51 +880,45 @@ analyze_exif_dates() {
     local use_fallback="$4"
     local min_year="${5:-1990}"
     local log_subdir="${6:-.}"
-    local total=$(wc -l < "$file_list")
-    
+    local total
+    total=$(wc -l < "$file_list")
+
+    local jobs="$JOBS"
+    [ "$total" -lt "$jobs" ] && jobs="$total"
+    [ "$jobs" -lt 1 ] && jobs=1
+
     echo ""
-    echo "Analyzing EXIF data..."
-    
-    # Output file header: file|date|status|new_path|source
-    > "$output_file"
-    
+    echo "Analyzing EXIF data (read mode: $EXIF_READ_MODE, jobs: $jobs)..."
+
+    : > "$output_file"
+
     # File with rejected dates
     local rejected_log="$log_subdir/log_rejected_dates.log"
     rm -f "$rejected_log"
-    
-    # Process each file individually for accurate EXIF reading
-    # This ensures proper date priority and avoids batch parsing issues
-    # (files matching --ignoreFile patterns were already removed in scan_files)
-    local current=0
-    local last_percent=-1
-    [ "$total" -eq 0 ] && total=1
 
-    while IFS= read -r file; do
-        [ -z "$file" ] && continue
-
-        current=$((current + 1))
-        local percent=$((current * 100 / total))
-        # Show progress only when percentage changes (reduces output from ~10000 to ~100 lines)
-        if [ "$percent" -ne "$last_percent" ]; then
-            printf "\rProcessing: %d/%d (%d%%)" "$current" "$total" "$percent"
-            last_percent="$percent"
-        fi
-        
-        # Extract all EXIF date/subsec tags in a single exiftool call.
-        # Populates EXIF_* globals (see extract_exif_dates for details).
-        extract_exif_dates "$file"
-
-        # Process this file with extracted EXIF data
-        process_exif_data "$file" "$EXIF_DATETIME_ORIGINAL" "$EXIF_SUBSEC_ORIG" \
-            "$EXIF_CREATE_DATE" "$EXIF_SUBSEC_DIG" "$EXIF_SUBSEC_TIME" \
-            "$EXIF_MEDIA_CREATE" "$EXIF_TRACK_CREATE" "$EXIF_MODIFY_DATE" \
-            "$output_dir" "$output_file" "$use_fallback" "$min_year" "$rejected_log" "$log_subdir"
-
-    done < "$file_list"
+    if [ "$jobs" -eq 1 ]; then
+        analyze_chunk "$file_list" "$output_file" "$output_dir" "$use_fallback" \
+            "$min_year" "$rejected_log" "$log_subdir" yes
+    else
+        local work
+        work=$(mktemp -d)
+        awk -v n="$jobs" -v total="$total" -v dir="$work" \
+            '{ print > sprintf("%s/chunk_%03d", dir, int((NR - 1) * n / total)) }' "$file_list"
+        local pids=() c
+        for c in "$work"/chunk_*; do
+            analyze_chunk "$c" "$c.out" "$output_dir" "$use_fallback" \
+                "$min_year" "$rejected_log" "$log_subdir" no &
+            pids+=($!)
+        done
+        wait_with_progress "$total" "$work" 'chunk_*.out' "${pids[@]}"
+        cat "$work"/chunk_*.out > "$output_file"
+        rm -rf "$work"
+    fi
 
     # Show information about rejected dates
     if [ -f "$rejected_log" ]; then
-        local rejected_count=$(wc -l < "$rejected_log")
+        local rejected_count
+        rejected_count=$(grep -vc '^WARNING:' "$rejected_log")
         if [ "$rejected_count" -gt 0 ]; then
             echo ""
             echo "Warning: $rejected_count files without any date (details in $rejected_log)"
@@ -850,7 +942,7 @@ analyze_exif_dates() {
 #
 parse_date_from_filename() {
     local filename="$1"
-    local basename=$(basename "$filename")
+    local basename="${filename##*/}"
     
     local year month day hour min sec
     
@@ -962,12 +1054,21 @@ write_exif_date() {
     local label="${5:-$file}"   # path shown in the log (file may be a staged temp copy)
 
     # Convert date format: 2013-04-10 09:43:42 → 2013:04:10 09:43:42
-    local exif_date=$(echo "$date" | sed 's/^\([0-9]\{4\}\)-\([0-9]\{2\}\)-\([0-9]\{2\}\)/\1:\2:\3/')
+    local exif_date="$date"
+    if [[ "$date" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})(.*)$ ]]; then
+        exif_date="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    fi
 
     # Write DateTimeOriginal and CreateDate tags
     # Use the auto-detected $EXIFTOOL path so the script works from any cwd.
     # -P keeps the file modification time unchanged.
-    if "$EXIFTOOL" -P -DateTimeOriginal="$exif_date" -CreateDate="$exif_date" -overwrite_original "$file" >/dev/null 2>&1; then
+    local ok="no"
+    if exif_server_run -P -overwrite_original "-DateTimeOriginal=$exif_date" "-CreateDate=$exif_date" "$file"; then
+        [[ "$EXIF_SRV_OUT" == *"1 image files updated"* ]] && ok="yes"
+    elif "$EXIFTOOL" -P -DateTimeOriginal="$exif_date" -CreateDate="$exif_date" -overwrite_original "$file" >/dev/null 2>&1; then
+        ok="yes"
+    fi
+    if [ "$ok" = "yes" ]; then
         echo "[SUCCESS] $label : Added DateTimeOriginal=$exif_date (parsed from $source)" >> "$exif_log"
         return 0
     else
@@ -1027,6 +1128,14 @@ validate_date() {
     return 0
 }
 
+# exif_to_iso VAR_NAME — "2012:02:04 19:20:30" → "2012-02-04 19:20:30" in place
+exif_to_iso() {
+    local -n _d="$1"
+    if [[ "$_d" =~ ^([0-9]{4}):([0-9]{2}):([0-9]{2})(.*)$ ]]; then
+        _d="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    fi
+}
+
 # Helper function for processing EXIF data of single file
 process_exif_data() {
     local full_path="$1"
@@ -1046,11 +1155,11 @@ process_exif_data() {
     local log_subdir="${15:-.}"
     
     # Normalize dates from EXIF format (2012:02:04 19:20:30) to ISO (2012-02-04 19:20:30)
-    datetime_original=$(echo "$datetime_original" | sed 's/^\([0-9]\{4\}\):\([0-9]\{2\}\):\([0-9]\{2\}\)/\1-\2-\3/')
-    create_date=$(echo "$create_date" | sed 's/^\([0-9]\{4\}\):\([0-9]\{2\}\):\([0-9]\{2\}\)/\1-\2-\3/')
-    media_create=$(echo "$media_create" | sed 's/^\([0-9]\{4\}\):\([0-9]\{2\}\):\([0-9]\{2\}\)/\1-\2-\3/')
-    track_create=$(echo "$track_create" | sed 's/^\([0-9]\{4\}\):\([0-9]\{2\}\):\([0-9]\{2\}\)/\1-\2-\3/')
-    modify_date=$(echo "$modify_date" | sed 's/^\([0-9]\{4\}\):\([0-9]\{2\}\):\([0-9]\{2\}\)/\1-\2-\3/')
+    exif_to_iso datetime_original
+    exif_to_iso create_date
+    exif_to_iso media_create
+    exif_to_iso track_create
+    exif_to_iso modify_date
     
     # Select best date (fallback hierarchy) with validation
     local date=""
@@ -1214,78 +1323,104 @@ transfer_sidecar() {
     done
 }
 
-# Process files (copy or move)
-process_files() {
-    local exif_data="$1"
-    local task="$2"
-    local log_subdir="${3:-.}"
-    local total=$(wc -l < "$exif_data")
-    local current=0
-    local copied=0
-    local moved=0
-    local skipped=0
-    local in_place=0
-    local removed=0
-    local failed=0
-    local with_date
-    with_date=$(grep -cF "|OK|" "$exif_data")
-    [ "$total" -eq 0 ] && total=1
+# Persistent ExifTool process (-stay_open) used for EXIF writes, so the ~0.1 s
+# Perl startup is paid once per worker instead of once per written file.
+exif_server_start() {
+    [ -n "${EXIF_SRV_PID:-}" ] && return 0
+    coproc EXIFSRV { exec "$EXIFTOOL" -stay_open True -@ - 2>&1; }
+    EXIF_SRV_PID="${EXIFSRV_PID:-}"
+}
 
-    echo ""
-    if [ "$task" = "copy" ]; then
-        echo "Copying files..."
-    elif [ "$task" = "move" ]; then
-        echo "Moving files..."
-    else
-        return 0
-    fi
-    
-    # Debug log files
+# exif_server_run ARGS... — run one ExifTool command; output in EXIF_SRV_OUT.
+# Returns 1 if the server is not running (caller falls back to a direct call).
+exif_server_run() {
+    [ -n "${EXIF_SRV_PID:-}" ] && [ -n "${EXIFSRV[1]:-}" ] || return 1
+    local a line
+    { for a in "$@"; do printf '%s\n' "$a"; done; printf -- '-execute\n'; } >&"${EXIFSRV[1]}" 2>/dev/null || return 1
+    EXIF_SRV_OUT=""
+    while IFS= read -r line <&"${EXIFSRV[0]}"; do
+        [ "$line" = "{ready}" ] && return 0
+        EXIF_SRV_OUT+="$line"$'\n'
+    done
+    EXIF_SRV_PID=""   # server died
+    return 1
+}
+
+exif_server_stop() {
+    [ -n "${EXIF_SRV_PID:-}" ] || return 0
+    [ -n "${EXIFSRV[1]:-}" ] && printf -- '-stay_open\nFalse\n' >&"${EXIFSRV[1]}" 2>/dev/null
+    wait "$EXIF_SRV_PID" 2>/dev/null
+    EXIF_SRV_PID=""
+}
+
+# wait_with_progress TOTAL DIR GLOB PID... — wait for background workers while
+# showing progress (number of result lines written so far into DIR/GLOB).
+wait_with_progress() {
+    local total="$1" dir="$2" glob="$3"; shift 3
+    local pids=("$@") p alive done_count rc=0
+    [ "$total" -lt 1 ] && total=1
+    while :; do
+        alive=0
+        for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+        # shellcheck disable=SC2086
+        done_count=$(cat "$dir"/$glob 2>/dev/null | wc -l)
+        printf "\rProcessing: %d/%d (%d%%) [%d parallel jobs]" "$done_count" "$total" $((done_count * 100 / total)) "${#pids[@]}"
+        [ "$alive" -eq 0 ] && break
+        sleep 0.5
+    done
+    for p in "${pids[@]}"; do wait "$p" || rc=1; done
+    return $rc
+}
+
+# process_chunk EXIF_DATA TASK LOG_SUBDIR STATUS_FILE SHOW_PROGRESS
+# Copies/moves the files listed in EXIF_DATA and writes one status line per
+# file to STATUS_FILE: COPIED, MOVED, SKIPPED (identical MD5), IN_PLACE, FAILED.
+# Workers running in parallel always get disjoint sets of target directories,
+# so two workers never write into the same folder (no name-collision races).
+process_chunk() {
+    local exif_data="$1" task="$2" log_subdir="$3" status_file="$4" show_progress="$5"
     local skipped_log="$log_subdir/log_skipped_files.log"
     local processed_log="$log_subdir/log_processed_files.log"
     local failed_log="$log_subdir/log_failed_files.log"
     local removed_log="$log_subdir/log_removed_duplicates.log"
     local exif_log="$log_subdir/log_exif_updates.log"
+    local total current=0 last_percent=-1 percent
+    total=$(wc -l < "$exif_data")
+    [ "$total" -eq 0 ] && total=1
+    : > "$status_file"
 
-    # Remove old logs if they exist
-    rm -f "$skipped_log" "$processed_log" "$failed_log" "$removed_log" "$exif_log"
-    
-    # Temporary file with operation statuses
-    local status_file=$(mktemp)
-    local last_percent=-1
-    
+    local source_file date status new_path date_source
     while IFS='|' read -r source_file date status new_path date_source; do
         current=$((current + 1))
-        local percent=$((current * 100 / total))
-        # Show progress only when percentage changes (reduces output from ~10000 to ~100 lines)
-        if [ "$percent" -ne "$last_percent" ]; then
-            printf "\rProcessing: %d/%d (%d%%)" "$current" "$total" "$percent"
-            last_percent="$percent"
+        if [ "$show_progress" = "yes" ]; then
+            percent=$((current * 100 / total))
+            # Show progress only when percentage changes
+            if [ "$percent" -ne "$last_percent" ]; then
+                printf "\rProcessing: %d/%d (%d%%)" "$current" "$total" "$percent"
+                last_percent="$percent"
+            fi
         fi
-        
+
         # Skip files without date
         if [ "$status" != "OK" ]; then
             echo "$source_file|FAILED|No EXIF date" >> "$status_file"
             echo "FAILED: $source_file (No EXIF date)" >> "$failed_log"
-            failed=$((failed + 1))
             continue
         fi
-        
+
         # Create target directory
-        local target_dir=$(dirname "$new_path")
+        local target_dir="${new_path%/*}"
         if ! mkdir -p "$target_dir" 2>/dev/null; then
             echo "$source_file|FAILED|Cannot create directory: $target_dir" >> "$status_file"
             echo "FAILED: $source_file (Cannot create directory: $target_dir)" >> "$failed_log"
-            failed=$((failed + 1))
             continue
         fi
-        
+
         # The source already sits exactly at its destination (e.g. source dir ==
         # target dir): nothing to do, and it must NOT be treated as a duplicate.
         if [ "$source_file" -ef "$new_path" ]; then
-            echo "$source_file|SKIPPED|Already in place" >> "$status_file"
+            echo "$source_file|IN_PLACE|Already in place" >> "$status_file"
             echo "SKIPPED: $source_file (already in place)" >> "$skipped_log"
-            in_place=$((in_place + 1))
             continue
         fi
 
@@ -1295,25 +1430,25 @@ process_files() {
         # earlier run already carries the EXIF date). The source is never modified.
         local staged=""
         if [ "$date_source" = "Filename" ]; then
-            staged="${target_dir}/.manage_images_staging_$$_${current}.${source_file##*.}"
+            staged="${target_dir}/.manage_images_staging_${BASHPID}_${current}.${source_file##*.}"
             if ! cp -p "$source_file" "$staged" 2>/dev/null; then
                 rm -f "$staged"
                 echo "$source_file|FAILED|Copy error" >> "$status_file"
                 echo "FAILED: $source_file (Copy error)" >> "$failed_log"
-                failed=$((failed + 1))
                 continue
             fi
+            exif_server_start
             write_exif_date "$staged" "$date" "filename" "$exif_log" "$source_file"
         fi
 
         # Check collisions and generate unique name
-        local final_path=$(generate_unique_path "$new_path" "${staged:-$source_file}" "$source_file")
+        local final_path
+        final_path=$(generate_unique_path "$new_path" "${staged:-$source_file}" "$source_file")
 
         if [ "$final_path" = "SAME" ]; then
             [ -n "$staged" ] && rm -f "$staged"
-            echo "$source_file|SKIPPED|Already in place" >> "$status_file"
+            echo "$source_file|IN_PLACE|Already in place" >> "$status_file"
             echo "SKIPPED: $source_file (already in place)" >> "$skipped_log"
-            in_place=$((in_place + 1))
             continue
         fi
 
@@ -1321,14 +1456,12 @@ process_files() {
             [ -n "$staged" ] && rm -f "$staged"
             echo "$source_file|SKIPPED|File already exists (identical MD5)" >> "$status_file"
             echo "SKIPPED: $source_file -> $new_path (identical MD5)" >> "$skipped_log"
-            skipped=$((skipped + 1))
 
             # In move mode remove source (duplicate already exists in target location).
             # generate_unique_path guarantees the existing copy is a different file.
             if [ "$task" = "move" ]; then
                 if rm "$source_file" 2>/dev/null; then
                     echo "REMOVED: $source_file (MD5 duplicate already exists: $new_path)" >> "$removed_log"
-                    removed=$((removed + 1))
                 else
                     echo "FAILED to remove: $source_file" >> "$removed_log"
                 fi
@@ -1359,27 +1492,105 @@ process_files() {
             if [ "$task" = "copy" ]; then
                 echo "$source_file|COPIED|$final_path" >> "$status_file"
                 echo "COPIED: [$date_source] $date : $source_file -> $final_path" >> "$processed_log"
-                copied=$((copied + 1))
             else
                 echo "$source_file|MOVED|$final_path" >> "$status_file"
                 echo "MOVED: [$date_source] $date : $source_file -> $final_path" >> "$processed_log"
-                moved=$((moved + 1))
             fi
         else
             local op_name="Copy"
             [ "$task" = "move" ] && op_name="Move"
             echo "$source_file|FAILED|$op_name error" >> "$status_file"
             echo "FAILED: $source_file ($op_name error)" >> "$failed_log"
-            failed=$((failed + 1))
         fi
     done < "$exif_data"
-    
+
+    exif_server_stop
+}
+
+# Process files (copy or move), sequentially or with $JOBS parallel workers
+process_files() {
+    local exif_data="$1"
+    local task="$2"
+    local log_subdir="${3:-.}"
+    local total
+    total=$(wc -l < "$exif_data")
+    local with_date
+    with_date=$(grep -cF "|OK|" "$exif_data")
+    [ "$total" -eq 0 ] && total=1
+
+    echo ""
+    if [ "$task" = "copy" ]; then
+        echo "Copying files..."
+    elif [ "$task" = "move" ]; then
+        echo "Moving files..."
+    else
+        return 0
+    fi
+
+    # Debug log files (workers append to them; each line is written atomically)
+    local skipped_log="$log_subdir/log_skipped_files.log"
+    local processed_log="$log_subdir/log_processed_files.log"
+    local failed_log="$log_subdir/log_failed_files.log"
+    local removed_log="$log_subdir/log_removed_duplicates.log"
+    local exif_log="$log_subdir/log_exif_updates.log"
+    rm -f "$skipped_log" "$processed_log" "$failed_log" "$removed_log" "$exif_log"
+
+    local status_file
+    status_file=$(mktemp)
+
+    local jobs="$JOBS"
+    [ "$with_date" -lt "$jobs" ] && jobs="$with_date"
+    [ "$jobs" -lt 1 ] && jobs=1
+
+    if [ "$jobs" -eq 1 ]; then
+        process_chunk "$exif_data" "$task" "$log_subdir" "$status_file" yes
+    else
+        # Split the work by TARGET DIRECTORY: every file going to the same
+        # YYYY/MM/DD folder is handled by the same worker, in the original order.
+        # A new folder goes to the worker with the fewest files so far.
+        local work
+        work=$(mktemp -d)
+        awk -F'|' -v n="$jobs" -v dir="$work" '
+            {
+                d = $4; sub(/\/[^\/]*$/, "", d)
+                if ($3 != "OK") w = 0
+                else if (d in assign) w = assign[d]
+                else {
+                    w = 0
+                    for (i = 1; i < n; i++) if (load[i] < load[w]) w = i
+                    assign[d] = w
+                }
+                load[w]++
+                print > sprintf("%s/proc_%03d", dir, w)
+            }' "$exif_data"
+        local pids=() c
+        for c in "$work"/proc_*; do
+            process_chunk "$c" "$task" "$log_subdir" "$c.status" no &
+            pids+=($!)
+        done
+        wait_with_progress "$total" "$work" 'proc_*.status' "${pids[@]}"
+        cat "$work"/proc_*.status > "$status_file"
+        rm -rf "$work"
+    fi
+
+    local copied moved skipped in_place removed failed
+    copied=$(grep -cF "|COPIED|" "$status_file")
+    moved=$(grep -cF "|MOVED|" "$status_file")
+    skipped=$(grep -cF "|SKIPPED|" "$status_file")
+    in_place=$(grep -cF "|IN_PLACE|" "$status_file")
+    failed=$(grep -cF "|FAILED|" "$status_file")
+    removed=0
+    [ -f "$removed_log" ] && removed=$(grep -c "^REMOVED:" "$removed_log")
+
     echo ""
     echo ""
     echo "======================================"
     echo "OPERATION SUMMARY"
     echo "======================================"
     printf "Files with valid date: %5d of %d (ready for operation)\n" "$with_date" "$(wc -l < "$exif_data")"
+    if [ "$jobs" -gt 1 ]; then
+        printf "Parallel jobs:         %5d\n" "$jobs"
+    fi
     echo ""
     if [ $copied -gt 0 ]; then
         printf "  Copied:           %5d files (%.1f%%)\n" "$copied" "$(awk "BEGIN {printf \"%.1f\", $copied * 100 / $total}")"
@@ -1431,8 +1642,7 @@ process_files() {
         echo ""
         echo "Error examples (first 5):"
         grep -F "|FAILED|" "$status_file" | head -5 | while IFS='|' read -r file status reason; do
-            local basename=$(basename "$file")
-            printf "  %-30s : %s\n" "$basename" "$reason"
+            printf "  %-30s : %s\n" "${file##*/}" "$reason"
         done
     fi
     
@@ -1581,6 +1791,14 @@ main() {
                 KEEP_SOURCE_TAG="yes"
                 shift
                 ;;
+            --jobs=*)
+                JOBS="${1#*=}"
+                shift
+                ;;
+            --exif-read=*)
+                EXIF_READ_MODE="${1#*=}"
+                shift
+                ;;
             --ignoreFile=*)
                 ignore_file_arg="${1#*=}"
                 shift
@@ -1625,6 +1843,25 @@ main() {
         exit 1
     fi
     
+    # Validate jobs
+    if [ "$JOBS" = "auto" ]; then
+        JOBS=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+        [[ "$JOBS" =~ ^[0-9]+$ ]] || JOBS=1
+        [ "$JOBS" -gt 64 ] && JOBS=64
+        JOBS_LABEL=" (auto = logical CPUs)"
+    fi
+    if ! [[ "$JOBS" =~ ^[0-9]+$ ]] || [ "$JOBS" -lt 1 ] || [ "$JOBS" -gt 64 ]; then
+        echo "Error: --jobs must be a number between 1 and 64, or 'auto'"
+        exit 1
+    fi
+    JOBS=$((10#$JOBS))
+
+    # Validate EXIF read mode
+    if [ "$EXIF_READ_MODE" != "batch" ] && [ "$EXIF_READ_MODE" != "single" ]; then
+        echo "Error: --exif-read must be 'batch' or 'single'"
+        exit 1
+    fi
+
     # Validate min_year
     if ! [[ "$min_year" =~ ^[0-9]{4}$ ]]; then
         echo "Error: --min-year must be a 4-digit year (e.g. 2000)"

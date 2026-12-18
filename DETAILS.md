@@ -680,7 +680,9 @@ For collections with 100,000+ files:
 2. Process each group separately (sequential processing)
 3. Merge organized directories afterward
 
-Note: Parallel execution of multiple instances is not supported due to process locking mechanism. Only one instance can run at a time. Process large collections sequentially or split source directories between separate machines/systems if parallel processing is required.
+Note: one run already uses all logical CPUs (`--jobs=auto`, the default), so
+there is no need to start several instances. Two instances writing into the
+same target directory are blocked by the lock file.
 
 Example:
 ```bash
@@ -729,6 +731,27 @@ File extensions are matched case-insensitively:
 ---
 
 ## Version History
+
+### Version 3.3 (December 2026) — performance
+- **Batch EXIF reading** (`--exif-read=batch`, default): one ExifTool process
+  reads a whole chunk of files instead of one process per file. The Perl
+  startup (~0.1-0.3 s) was the dominant cost; analysis is now ~10x+ faster.
+  `--exif-read=single` keeps the previous behaviour.
+- **Persistent ExifTool for EXIF writes**: dates parsed from filenames are
+  written through one `-stay_open` ExifTool process per worker.
+- **Parallel workers** (`--jobs=N|auto`, default `auto` = logical CPUs):
+  on 3 cores × 2 threads, 1000 files are copied 3.2x faster with 6 jobs than
+  with 1 (Hyper-Threading adds ~30% over 3 jobs; 12 jobs is slower again).
+  Analysis is split into N contiguous
+  chunks (merged in the original order); copy/move is split by target
+  folder, so workers never write into the same folder and name-collision
+  handling (`_1`, `_2`, MD5 duplicates) stays deterministic. Output is
+  identical to `--jobs=1` (verified by `test_regressions.sh`).
+- Removed per-file `echo | sed | cut | tr` subprocesses from date parsing and
+  path generation (pure bash parameter expansion).
+- `test_regressions.sh`: new equivalence tests (single vs batch vs parallel),
+  `--jobs=N` to run the whole suite in parallel mode, `--bench-configs` for a
+  configuration comparison table, `--bench-only`.
 
 ### Version 3.2 (December 2026)
 - **Fixed (data loss)**: `--task=move` with the target equal to (or inside)

@@ -12,6 +12,8 @@
 #   ./test_regressions.sh --with-smoke  # also run test_manage_images.sh (~4 min)
 #   ./test_regressions.sh --benchmark   # also run the performance benchmark
 #   ./test_regressions.sh --all         # regression + smoke + benchmark
+#   ./test_regressions.sh --bench-only  # benchmark only (skip regression tests)
+#   ./test_regressions.sh --jobs=4      # run every test with manage_images.sh --jobs=4
 #   ./test_regressions.sh --keep        # keep the temporary directory
 #   ./test_regressions.sh -h            # help
 #
@@ -20,6 +22,9 @@
 #   --bench-video-mb=M   size of each benchmark video in MB (default 1)
 #   --min-rate=X         FAIL if full copy runs slower than X files/s
 #   --bench-csv=FILE     append the results to FILE (to compare runs over time)
+#   --bench-configs=LIST compare configurations, e.g. "single:1,batch:1,batch:4"
+#                        (READ_MODE:JOBS; "default" = no extra options, for
+#                        older script versions). Prints a comparison table.
 #
 # The benchmark generates a corpus (50% photos with EXIF, 30% photos dated
 # only by filename, 20% videos), times dry-run analysis, copy, copy re-run
@@ -52,6 +57,9 @@ BENCH_FILES=200
 BENCH_VIDEO_MB=1
 MIN_RATE=""
 BENCH_CSV=""
+BENCH_CONFIGS=""
+TEST_JOBS=""
+BENCH_ONLY="no"
 for arg in "$@"; do
     case "$arg" in
         --keep) KEEP="yes" ;;
@@ -62,7 +70,10 @@ for arg in "$@"; do
         --bench-video-mb=*) BENCH_VIDEO_MB="${arg#*=}"; WITH_BENCH="yes" ;;
         --min-rate=*) MIN_RATE="${arg#*=}"; WITH_BENCH="yes" ;;
         --bench-csv=*) BENCH_CSV="${arg#*=}"; WITH_BENCH="yes" ;;
-        -h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --bench-configs=*) BENCH_CONFIGS="${arg#*=}"; WITH_BENCH="yes" ;;
+        --jobs=*) TEST_JOBS="${arg#*=}" ;;
+        --bench-only) BENCH_ONLY="yes"; WITH_BENCH="yes" ;;
+        -h|--help) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $arg"; exit 2 ;;
     esac
 done
@@ -156,8 +167,18 @@ make_mp4() {
 md5() { md5sum "$1" 2>/dev/null | cut -d' ' -f1; }
 exif_dto() { "$EXIFTOOL" -s3 -DateTimeOriginal "$1" 2>/dev/null; }
 
-# Run manage_images.sh with logs kept inside the work dir
-run_manage() { LOG_DIR="$WORK/logs" "$MANAGE" "$@" > "$WORK/last_run.log" 2>&1; }
+# Run manage_images.sh with logs kept inside the work dir.
+# --jobs=N given to this test script is passed on to every run.
+run_manage() {
+    local extra=()
+    [ -n "$TEST_JOBS" ] && extra=("--jobs=$TEST_JOBS")
+    LOG_DIR="$WORK/logs" "$MANAGE" "${extra[@]}" "$@" > "$WORK/last_run.log" 2>&1
+}
+
+# Listing "relative-path md5" of every file below a directory (for comparing runs)
+tree_signature() {
+    (cd "$1" && find . -type f -exec md5sum {} + | awk '{print $2, $1}' | sort)
+}
 run_cleanup() { "$CLEANUP" "$@" > "$WORK/last_run.log" 2>&1; }
 
 # -----------------------------------------------------------------------------
@@ -367,6 +388,62 @@ test_limit_after_ignore() {
     assert_eq "$(count_files "$d/out" -name 'SYNOPHOTO_THUMB_*')" "0" "thumbnails ignored"
 }
 
+# A corpus that exercises name collisions, MD5 duplicates, filename dates,
+# videos and many target folders — used to compare execution modes.
+build_mode_corpus() {
+    local d="$1" i
+    for i in 1 2 3 4 5 6 7 8; do
+        make_jpeg "$d/cam/DSC_$i.jpg" "2023:0$(( i % 3 + 1 )):1$i 10:00:00"
+        make_jpeg "$d/phone/IMG_2023050${i}_12000$i.jpg"
+    done
+    make_jpeg_variant "$d/cam2/DSC_1.jpg" 1                         # same date as cam/DSC_1 → _1
+    "$EXIFTOOL" -q -overwrite_original -DateTimeOriginal="2023:02:11 10:00:00" "$d/cam2/DSC_1.jpg"
+    cp -p "$d/cam/DSC_2.jpg" "$d/cam2/DSC_2_copy.jpg"               # MD5 duplicate
+    cp -p "$d/phone/IMG_20230501_120001.jpg" "$d/cam2/IMG_20230501_120001.jpg"  # duplicate, filename-dated
+    make_mp4 "$d/video/clip.mp4" "$(date -u -d "2023-06-01 10:00:00" +%s)"
+    echo '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>' > "$d/phone/IMG_20230501_120001.xmp"
+}
+
+test_parallel_matches_sequential() {
+    section "--jobs=N and --exif-read: identical results to a sequential run"
+    local d="$WORK/modes"
+    build_mode_corpus "$d/src"
+
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=1 --exif-read=single --task=copy "$d/src" "$d/out_seq" >/dev/null 2>&1
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=1 --exif-read=batch  --task=copy "$d/src" "$d/out_batch" >/dev/null 2>&1
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=4 --exif-read=batch  --task=copy "$d/src" "$d/out_par" >/dev/null 2>&1
+
+    local ref; ref=$(tree_signature "$d/out_seq")
+    assert_eq "$(printf '%s\n' "$ref" | grep -c '\.jpg')" "17" "sequential reference run produced 17 photos"
+    assert_eq "$(tree_signature "$d/out_batch")" "$ref" "batch EXIF read = single read (names and content)"
+    assert_eq "$(tree_signature "$d/out_par")" "$ref" "--jobs=4 = sequential (names and content)"
+
+    # Re-run in parallel: everything must be detected as duplicates
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=4 --task=copy "$d/src" "$d/out_par" >/dev/null 2>&1
+    assert_eq "$(tree_signature "$d/out_par")" "$ref" "--jobs=4 re-run adds no duplicates"
+
+    # Parallel move in place twice: nothing may be lost
+    cp -a "$d/src" "$d/inplace"
+    local before; before=$(count_files "$d/inplace" -name '*.jpg')
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=4 --task=move "$d/inplace" "$d/inplace" >/dev/null 2>&1
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=4 --task=move "$d/inplace" "$d/inplace" >/dev/null 2>&1
+    assert_eq "$(count_files "$d/inplace" -name '*.jpg')" "$(( before - 2 ))" "--jobs=4 in-place move: only the 2 MD5 duplicates removed"
+    assert_eq "$(count_files "$d/inplace" -name '.manage_images_staging*')" "0" "no staging leftovers"
+}
+
+test_jobs_validation() {
+    section "--jobs / --exif-read validation"
+    local d="$WORK/jobsval"; mkdir -p "$d"
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=0 "$d" "$d/out" >/dev/null 2>&1
+    assert_eq "$?" "1" "--jobs=0 rejected"
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=abc "$d" "$d/out" >/dev/null 2>&1
+    assert_eq "$?" "1" "--jobs=abc rejected"
+    LOG_DIR="$WORK/logs" "$MANAGE" --exif-read=fast "$d" "$d/out" >/dev/null 2>&1
+    assert_eq "$?" "1" "--exif-read=fast rejected"
+    LOG_DIR="$WORK/logs" "$MANAGE" --jobs=auto "$d" "$d/out" >/dev/null 2>&1
+    assert_eq "$?" "0" "--jobs=auto accepted"
+}
+
 # =============================================================================
 # remove_empty_dirs.sh
 # =============================================================================
@@ -567,6 +644,95 @@ run_benchmark() {
     fi
 }
 
+# ---- Configuration comparison (--bench-configs) ----------------------------
+MATRIX_ROWS=()
+
+# config_args CONFIG → manage_images.sh options in CONFIG_ARGS
+config_args() {
+    CONFIG_ARGS=()
+    [ "$1" = "default" ] && return 0
+    CONFIG_ARGS=("--exif-read=${1%%:*}" "--jobs=${1##*:}")
+}
+
+run_benchmark_matrix() {
+    section "benchmark: comparing configurations on $BENCH_FILES files"
+    local b="$WORK/bench" t cfg i=0 ref="" sig an cp same
+    BENCH_N="$BENCH_FILES"
+    info "Generating corpus..."
+    t=$(now_ms)
+    generate_bench_corpus "$b/src" "$BENCH_N" "$BENCH_VIDEO_MB"
+    BENCH_GEN_MS=$(( $(now_ms) - t ))
+    BENCH_BYTES=$(du -sb "$b/src" | cut -f1)
+    assert_eq "$(count_files "$b/src")" "$BENCH_N" "corpus generated ($BENCH_N_EXIF EXIF photos, $BENCH_N_FNAME filename-dated, $BENCH_N_VID videos)"
+
+    IFS=',' read -ra cfgs <<< "$BENCH_CONFIGS"
+    for cfg in "${cfgs[@]}"; do
+        i=$((i + 1))
+        config_args "$cfg"
+        info "Config $i/${#cfgs[@]}: $cfg — analysis (dry-run)..."
+        bench_run an "${CONFIG_ARGS[@]}" "$b/src" "$b/out_dry_$i"
+        info "Config $i/${#cfgs[@]}: $cfg — copy..."
+        bench_run cp "${CONFIG_ARGS[@]}" --task=copy "$b/src" "$b/out_$i"
+        assert_eq "$(count_files "$b/out_$i")" "$BENCH_N" "[$cfg] copy placed all $BENCH_N files"
+        sig=$(tree_signature "$b/out_$i" | md5sum | cut -d' ' -f1)
+        if [ -z "$ref" ]; then ref="$sig"; same="reference"
+        elif [ "$sig" = "$ref" ]; then same="yes"; pass "[$cfg] output identical to the first configuration"
+        else same="NO"; fail "[$cfg] output differs from the first configuration"
+        fi
+        rm -rf "$b/out_$i" "$b/out_dry_$i"
+        MATRIX_ROWS+=("$cfg|$an|$cp|$same")
+    done
+
+    if [ -n "$MIN_RATE" ]; then
+        local last="${MATRIX_ROWS[-1]}" last_cp rate
+        last_cp=$(echo "$last" | cut -d'|' -f3)
+        rate=$(calc "%.2f" "$BENCH_N * 1000 / $last_cp")
+        if awk "BEGIN { exit !($rate >= $MIN_RATE) }"; then
+            pass "copy rate of the last configuration $rate files/s >= required $MIN_RATE"
+        else
+            fail "copy rate of the last configuration $rate files/s < required $MIN_RATE"
+        fi
+    fi
+    if [ -n "$BENCH_CSV" ]; then
+        [ -s "$BENCH_CSV" ] || echo "timestamp,config,files,video_mb,corpus_mb,analysis_ms,copy_ms,copy_files_per_s,identical" > "$BENCH_CSV"
+        local row c a k sm
+        for row in "${MATRIX_ROWS[@]}"; do
+            IFS='|' read -r c a k sm <<< "$row"
+            echo "$(date '+%Y-%m-%d %H:%M:%S'),$c,$BENCH_N,$BENCH_VIDEO_MB,$(calc "%.1f" "$BENCH_BYTES / 1048576"),$a,$k,$(calc "%.2f" "$BENCH_N * 1000 / $k"),$sm" >> "$BENCH_CSV"
+        done
+        info "Results appended to $BENCH_CSV"
+    fi
+    rm -rf "$b"
+}
+
+print_matrix() {
+    [ "${#MATRIX_ROWS[@]}" -gt 0 ] || return 0
+    local n="$BENCH_N" base_an base_cp row cfg an cp same
+    printf "\n${C_BOLD}===== EFFICIENCY: CONFIGURATION COMPARISON =====${C_RESET}\n"
+    printf "Corpus: %d files (%d EXIF photos, %d filename-dated, %d videos), %s MB, CPU cores: %s\n\n" \
+        "$n" "$BENCH_N_EXIF" "$BENCH_N_FNAME" "$BENCH_N_VID" "$(calc "%.1f" "$BENCH_BYTES / 1048576")" "$(nproc 2>/dev/null || echo '?')"
+    printf "  %-16s %11s %9s %11s %9s %9s %9s %10s\n" "Config" "Analysis" "files/s" "Copy" "files/s" "ms/file" "Speedup" "Identical"
+    printf "  %-16s %11s %9s %11s %9s %9s %9s %10s\n" "----------------" "-----------" "---------" "-----------" "---------" "---------" "---------" "----------"
+    IFS='|' read -r cfg base_an base_cp same <<< "${MATRIX_ROWS[0]}"
+    for row in "${MATRIX_ROWS[@]}"; do
+        IFS='|' read -r cfg an cp same <<< "$row"
+        printf "  %-16s %11s %9s %11s %9s %9s %8sx %10s\n" "$cfg" "$(fmt_dur "$an")" "$(calc "%.1f" "$n * 1000 / $an")" \
+            "$(fmt_dur "$cp")" "$(calc "%.1f" "$n * 1000 / $cp")" "$(calc "%.1f" "$cp / $n")" \
+            "$(calc "%.1f" "$base_cp / $cp")" "$same"
+    done
+    echo ""
+    echo "Config = EXIF read mode : parallel jobs (\"default\" = script defaults)."
+    echo "Speedup = copy time of the first configuration / copy time of this one."
+    echo "Identical = output tree (names + MD5) equal to the first configuration."
+    IFS='|' read -r cfg an cp same <<< "${MATRIX_ROWS[-1]}"
+    echo ""
+    echo "Projection for copy mode with \"$cfg\":"
+    local k
+    for k in 1000 10000 50000; do
+        printf "  %6d files ≈ %s\n" "$k" "$(fmt_dur $(( cp * k / n )))"
+    done
+}
+
 # One row of the phase table: NAME MS FILES
 bench_row() {
     local name="$1" ms="$2" n="$3"
@@ -634,6 +800,7 @@ print_efficiency() {
 # -----------------------------------------------------------------------------
 START=$(date +%s)
 
+if [ "$BENCH_ONLY" != "yes" ]; then
 test_move_in_place
 test_move_target_inside_source
 test_dry_run_is_read_only
@@ -646,9 +813,12 @@ test_video_utc
 test_source_tags
 test_xmp_sidecars
 test_limit_after_ignore
+test_parallel_matches_sequential
+test_jobs_validation
 test_cleanup_protects_data
 test_cleanup_dry_run
 test_cleanup_trailing_slash_and_depth
+fi
 
 REGRESSION_S=$(( $(date +%s) - START ))
 
@@ -670,11 +840,17 @@ fi
 
 BENCH_RESULT="skipped (use --benchmark)"
 if [ "$WITH_BENCH" = "yes" ]; then
-    run_benchmark
-    BENCH_RESULT="done ($BENCH_N files)"
+    if [ -n "$BENCH_CONFIGS" ]; then
+        run_benchmark_matrix
+        BENCH_RESULT="done ($BENCH_N files, ${#MATRIX_ROWS[@]} configurations)"
+    else
+        run_benchmark
+        BENCH_RESULT="done ($BENCH_N files)"
+    fi
 fi
 
 print_efficiency
+print_matrix
 
 printf "\n${C_BOLD}===== SUMMARY =====${C_RESET}\n"
 printf "Assertions: %d passed, %d failed (total %d s, regression tests %d s)\n" \
