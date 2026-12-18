@@ -6,6 +6,8 @@ Complete reference for both scripts in the Photo and Video Organization Toolkit.
 
 - [manage_images.sh](#manage_imagesh)
 - [remove_empty_dirs.sh](#remove_empty_dirsh)
+- [extract_damaged.sh](#extract_damagedsh)
+- [fix_video_times.sh](#fix_video_timessh)
 - [Processing Workflows](#processing-workflows)
 - [Testing Guide](#testing-guide)
 - [Troubleshooting](#troubleshooting)
@@ -128,6 +130,14 @@ The script attempts to extract dates from multiple sources in this order:
 7. XMP sidecar file (`filename.xmp` alongside the photo — Adobe, Lightroom, Darktable)
 8. Directory path (`YYYY/MM/DD` in path — day-level precision, time = 00:00:00)
 9. FileModifyDate (least reliable - system file modification date)
+
+**Videos (MP4/MOV):** the QuickTime dates (CreateDate, MediaCreateDate,
+TrackCreateDate, ModifyDate) are read as stored and then interpreted per file
+(since 3.7): kept as local time when the camera maker stores local time or
+when the file's modification time matches the value as local time, otherwise
+converted from UTC. The date source in the statistics shows which rule was
+used: `CreateDate (UTC)` or `CreateDate (local)`. Diagram:
+[README → Video time](README.md#video-time-utc-or-local).
 
 ### Processing Flow - File with Valid EXIF Date
 
@@ -485,6 +495,66 @@ These directories and system files are detected and preserved or ignored:
 - desktop.ini (Windows metadata)
 - ehthumbs.db (Windows thumbnail cache)
 - Thumbs.db (Windows metadata)
+
+---
+
+## extract_damaged.sh
+
+Moves damaged files out of an archive into a separate folder outside it.
+Diagram: [README → Moving damaged files](README.md#moving-damaged-files-out-of-the-archive).
+
+```bash
+./extract_damaged.sh [--apply] [--jobs=N|auto] [--from-log=FILE] ARCHIVE DAMAGED_DIR
+```
+
+| Option | Meaning |
+|---|---|
+| (none) | Preview: what would be moved, counts by kind of damage; nothing moved |
+| `--apply` | Move the damaged files out |
+| `--jobs=N\|auto` | Parallel EXIF reading during the scan |
+| `--from-log=FILE` | Use `log_damaged_files.log` of an earlier preview of ARCHIVE instead of scanning again |
+
+How it works:
+
+1. **Detection** is not its own: it runs `manage_images.sh` in preview mode on
+   ARCHIVE onto itself and reads `log_damaged_files.log`. Both scripts always
+   agree on what is damaged.
+2. Each damaged file is copied to `DAMAGED_DIR/<same relative path>`; the copy
+   is verified (MD5) and only then the file is removed from the archive. A name
+   already used in DAMAGED_DIR gets `_1`, `_2`; nothing is overwritten.
+3. A file changed after the scan (newer than the damage list) is left alone.
+4. Report `DAMAGED_DIR/extract_<date>.log`: one line per file
+   (`EXTRACTED | kind | size | md5 | reason | from -> to`) and a summary by
+   kind of damage. The preview writes the same report to
+   `logs/extract_damaged_<date>/report.log`.
+5. **Undo** is the ordinary move:
+   `manage_images.sh --task=move --allow-damaged DAMAGED_DIR ARCHIVE`
+   (dates come from the file names, as for any file without EXIF).
+
+DAMAGED_DIR must be outside ARCHIVE (otherwise the next scan finds the same
+files again); the script refuses to run otherwise.
+
+---
+
+## fix_video_times.sh
+
+One-off fix for archives made by versions before 3.2, which named phone
+videos with the UTC time. Diagram:
+[README → Upgrading from a version before 3.2](README.md#upgrading-from-a-version-before-32-videos).
+
+```bash
+./fix_video_times.sh SOURCE ARCHIVE            # preview
+./fix_video_times.sh SOURCE ARCHIVE --apply    # rename
+```
+
+For every video in SOURCE whose UTC and local time differ, it looks in
+ARCHIVE for the name an old version gave it (UTC time, UTC day folder). Only
+a file with the same size and MD5 is renamed to the local-time name (moving
+to the right day folder if needed). Nothing is deleted or overwritten; a
+taken name is reported and skipped. Log: `logs/fix_video_times_<date>.log`.
+
+Videos whose source is gone are fixed by organizing the archive in place:
+`manage_images.sh --task=move ARCHIVE/YEAR ARCHIVE` (preview first).
 
 ---
 
@@ -887,7 +957,8 @@ File extensions are matched case-insensitively:
   SourceForge; the SourceForge URL is now used as a fallback.
 - **Fixed**: video dates. QuickTime dates (MP4/MOV) are stored in UTC; they
   are now converted to local time (`-api QuickTimeUTC`), so videos land on
-  the same day and hour as photos.
+  the same day and hour as photos. *(Replaced in 3.7 by the per-file rule:
+  cameras that store local time are no longer shifted.)*
 - **Fixed**: date validation now rejects impossible dates (month 13, day 99,
   30 February, 00:00) and dates later than tomorrow.
 - **Fixed**: paths containing a single quote broke file scanning (`eval`);

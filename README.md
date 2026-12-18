@@ -126,6 +126,39 @@ flowchart TD
 
 Details: [DETAILS.md → Copy Safety](DETAILS.md#copy-safety).
 
+### The whole picture — from phone to mirror
+
+```mermaid
+flowchart LR
+    PH[("📱 Phone backups<br/>homes/USER/Photos")]
+    IMP[("📥 Other imports<br/>USB drive, camera card")]
+    ARCH[("🗄️ ARCHIVE<br/>YYYY/MM/DD")]
+    MIR[("🛡️ MIRROR<br/>second copy")]
+    DMG[("⚠️ DAMAGED<br/>outside the archive")]
+
+    PH -- "manage_images.sh --task=copy<br/>daily" --> ARCH
+    IMP -- "manage_images.sh<br/>--task=copy or move" --> ARCH
+    ARCH -- "manage_images.sh --task=copy<br/>monthly" --> MIR
+    ARCH -- "extract_damaged.sh --apply" --> DMG
+    DMG -. "undo: manage_images.sh<br/>--task=move --allow-damaged" .-> ARCH
+
+    classDef store fill:#f3f4f6,stroke:#6b7280,color:#111
+    classDef safe fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef warn fill:#fef3c7,stroke:#d97706,color:#111
+    class PH,IMP,ARCH store
+    class MIR safe
+    class DMG warn
+```
+
+- **Copy never deletes anything in the target.** A photo deleted from the
+  archive by mistake stays in the mirror; copying the mirror back to the
+  archive restores it (identical files are skipped).
+- **The same file always gets the same name**, so repeated copy runs only add
+  what is new; identical files (same MD5) are skipped.
+- **Every change can be previewed first**: run without `--task` (or without
+  `--apply`) and read the plan before changing anything.
+
+
 ## Quick Start
 
 ### Installation
@@ -223,6 +256,28 @@ phone video a second time. Fix the archive once before the first copy run:
 ./fix_video_times.sh /path/to/source /path/to/archive --apply
 ```
 
+```mermaid
+flowchart TD
+    S["🎬 Video in SOURCE<br/>CreateDate 18:35:28 UTC<br/>= 19:35:28 local"]
+    OLD["Name an old version gave it in the archive<br/>2025/12/13/VID_20251213_<b>183528</b>.mp4"]
+    SAME{"That file exists<br/>with the same size and MD5?"}
+    FREE{"New name<br/>VID_20251213_<b>193528</b>.mp4<br/>free?"}
+    NO1["Not touched<br/>(not found / other video)"]
+    NO2["Not touched<br/>(name taken)"]
+    OK["✅ Renamed<br/>(only with --apply)"]
+
+    S --> OLD --> SAME
+    SAME -- no --> NO1
+    SAME -- yes --> FREE
+    FREE -- no --> NO2
+    FREE -- yes --> OK
+
+    classDef ok fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef skip fill:#f3f4f6,stroke:#6b7280,color:#111
+    class OK ok
+    class NO1,NO2 skip
+```
+
 Only archive files with the same content (MD5) as a video in the source are
 renamed; nothing is deleted or overwritten, other archive videos (e.g. from
 cameras that store local time) are not touched, and running it again is safe.
@@ -244,6 +299,33 @@ Files already at their correct name stay untouched. A file whose identical copy
 it, the preview lists it as `DUPLICATE` together with the copy that stays.
 
 ### Video time (UTC or local)
+
+```mermaid
+flowchart TD
+    V["🎬 Video MP4 / MOV<br/>stored time, e.g. <b>11:14</b>"]
+    MK{"Camera maker known<br/>to store local time?<br/>Nikon, Canon, Sony, ..."}
+    FT{"File modification time<br/>= stored time read as local?<br/>(within 10 min)"}
+    LOC["<b>Local time</b> - keep as is<br/>VID_..._111420.mp4"]
+    UTC["<b>UTC</b> - convert to local<br/>11:14 UTC = 13:14 (UTC+2)<br/>VID_..._131420.mp4"]
+
+    V --> MK
+    MK -- yes --> LOC
+    MK -- no --> FT
+    FT -- yes --> LOC
+    FT -- "no / unknown" --> UTC
+
+    classDef keep fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef conv fill:#e7f1ff,stroke:#3b82f6,color:#111
+    class LOC keep
+    class UTC conv
+```
+
+| Device (examples) | Stores | Recognized by | Result |
+|---|---|---|---|
+| Android phones, iPhone | UTC | default | converted to local time |
+| Nikon / Canon / Sony camera | local time | camera maker | kept |
+| Older phones that store local time | local time | file modification time | kept |
+| File copied without its original time | unknown | default | treated as UTC |
 
 QuickTime videos (MP4/MOV) store their date in UTC by the spec, and phones do
 so. Many cameras store local time instead. For each video the script keeps
@@ -283,6 +365,35 @@ damage, and a summary by kind.
 # reuse the damage list of a recent preview instead of scanning again
 ./extract_damaged.sh --apply --from-log=logs/<date>/log_damaged_files.log /path/to/archive /path/to/DAMAGED
 ```
+
+```mermaid
+flowchart LR
+    A[("🗄️ ARCHIVE")]
+    SC["<b>1. Scan</b><br/>manage_images.sh preview<br/>finds damaged files"]
+    AP{"--apply?"}
+    PR["<b>Preview</b><br/>counts by kind of damage<br/>nothing moved"]
+    CH{"Changed since<br/>the scan?"}
+    KEEP["Left in the archive<br/>(SKIPPED)"]
+    CP["<b>2. Copy</b> to DAMAGED/YYYY/MM/DD<br/>MD5 verified"]
+    RM["<b>3. Remove</b> from the archive<br/>report: size, MD5, damage"]
+    D[("⚠️ DAMAGED<br/>+ extract_date.log")]
+
+    A --> SC --> AP
+    AP -- no --> PR
+    AP -- yes --> CH
+    CH -- yes --> KEEP
+    CH -- no --> CP --> RM --> D
+    D -. "undo: manage_images.sh<br/>--task=move --allow-damaged" .-> A
+
+    classDef safe fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef warn fill:#fef3c7,stroke:#d97706,color:#111
+    class PR,KEEP safe
+    class D warn
+```
+
+Kinds of damage: empty file (0 bytes), file of only zero bytes, truncated
+video, file format error, content that is not a photo/video. Harmless
+warnings (`[minor]`, `Bad PrintIM size`) are not damage.
 
 A file is moved only after its copy in DAMAGED is verified (MD5); files
 changed after the scan are left alone. To put files back (e.g. after a
@@ -392,15 +503,28 @@ This software is provided "as is" without warranty. Always test with a small sam
 
 ## Recurring Execution (Synology NAS Example)
 
-For automated recurring organization on Synology NAS, create a custom script and schedule it via Task Scheduler:
+Schedule these commands in Synology's Task Scheduler (Control Panel → Task
+Scheduler → Create → Scheduled Task → User-defined script). The layout follows
+[The whole picture](#the-whole-picture--from-phone-to-mirror):
 
 ```bash
-#!/bin/bash
-cd /volume1/scripts
-bash /volume1/scripts/manage_images.sh --task=move --limit=20000 /volume1/IMPORTER /volume1/photo/ARCHIVES
+# daily: phone backups -> archive (copy: the phone backups stay untouched)
+cd /volume1/scripts && bash manage_images.sh --task=copy --limit=50000 \
+    --ignoreFile=Screenshot_,Paint_ --keepSourceTag \
+    /volume1/homes/USER/Photos /volume1/photo/ARCHIVE
+
+# monthly: archive -> mirror (copy never deletes anything in the mirror)
+cd /volume1/scripts && bash manage_images.sh --task=copy --limit=200000 \
+    --ignoreFile=Screenshot_,Paint_ --keepSourceTag \
+    /volume1/photo/ARCHIVE /volume1/MIRROR/ARCHIVE
+
+# a folder for one-off imports (USB, camera card): move, then tidy up
+cd /volume1/scripts && bash manage_images.sh --task=move /volume1/IMPORTER /volume1/photo/ARCHIVE \
+    && bash remove_empty_dirs.sh --delete /volume1/IMPORTER
 ```
 
-Then schedule this script to run periodically (e.g., daily, weekly) via Synology's Task Scheduler.
+Logs of every run are in `/volume1/scripts/logs/<date>/`. Run a new command
+once without `--task` first and read the preview.
 
 ## Performance
 
