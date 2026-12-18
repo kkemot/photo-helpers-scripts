@@ -295,7 +295,7 @@ replace a photo that is already in the collection:
 
 ### Supported Formats
 
-**Images:** jpg, jpeg, png, gif, bmp, tiff, tif, raw, cr2, nef, arw, dng, heic, heif, webp
+**Images:** jpg, jpeg, png, gif, bmp, tiff, tif, raw, cr2, nef, arw, rw2, dng, heic, heif, webp
 
 **Videos:** mp4, mov, avi, mkv, wmv, flv, webm, m4v, mpg, mpeg, 3gp, mts, m2ts
 
@@ -785,6 +785,7 @@ File extensions are matched case-insensitively:
   back.
 - Tests: regression test with a real `Bad PrintIM size` JPEG and MP4 files
   with a trailer and with cut-off media data.
+- Panasonic RAW `.rw2` added to the supported image formats.
 - New `fix_video_times.sh`: one-time rename of videos that versions before
   3.2 archived with UTC time, so the next copy run does not duplicate them
   (see README → Upgrading from a version before 3.2).

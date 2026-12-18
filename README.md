@@ -292,7 +292,7 @@ cameras that store local time) are not touched, and running it again is safe.
 
 ## Supported Formats
 
-Images: jpg, jpeg, png, gif, bmp, tiff, tif, raw, cr2, nef, arw, dng, heic, heif, webp
+Images: jpg, jpeg, png, gif, bmp, tiff, tif, raw, cr2, nef, arw, rw2, dng, heic, heif, webp
 
 Videos: mp4, mov, avi, mkv, wmv, flv, webm, m4v, mpg, mpeg, 3gp, mts, m2ts
 

@@ -30,7 +30,7 @@ LOCK_FILE=""
 EXIFTOOL="$SCRIPT_DIR/Image-ExifTool/exiftool"
 
 # Image file extensions
-IMAGE_EXTENSIONS="jpg jpeg png gif bmp tiff tif raw cr2 nef arw dng heic heif webp"
+IMAGE_EXTENSIONS="jpg jpeg png gif bmp tiff tif raw cr2 nef arw rw2 dng heic heif webp"
 
 # Video file extensions
 VIDEO_EXTENSIONS="mp4 mov avi mkv wmv flv webm m4v mpg mpeg 3gp mts m2ts"

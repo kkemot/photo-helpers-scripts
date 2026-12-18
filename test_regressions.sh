@@ -550,6 +550,16 @@ test_fix_video_times() {
     assert_eq "$(count_files "$d/arch")" "2" "next copy run adds no duplicate"
 }
 
+test_rw2_raw() {
+    section "Panasonic RAW (.RW2) is found and organized by its EXIF date"
+    local d="$WORK/rw2" sample="$SCRIPT_DIR/Image-ExifTool/t/images/Panasonic.rw2"
+    if [ ! -f "$sample" ]; then info "skipped: $sample not available"; return; fi
+    mkdir -p "$d/src"; cp "$sample" "$d/src/P1000123.RW2"
+    run_manage --task=move "$d/src" "$d/out"
+    assert_exists "$d/out/2008/08/06/IMG_20080806_152156.rw2" ".RW2 moved to its EXIF date folder"
+    assert_eq "$(count_files "$d/src")" "0" "nothing left in source"
+}
+
 test_staging_leftover() {
     section "leftover staging file of an interrupted run is ignored and removed"
     local d="$WORK/leftover"
@@ -1024,6 +1034,7 @@ test_no_overwrite_primitives
 test_damaged_files_held_back
 test_benign_warnings
 test_fix_video_times
+test_rw2_raw
 test_staging_leftover
 test_pipe_in_names
 test_extension_case
