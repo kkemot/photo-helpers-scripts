@@ -785,6 +785,9 @@ File extensions are matched case-insensitively:
   back.
 - Tests: regression test with a real `Bad PrintIM size` JPEG and MP4 files
   with a trailer and with cut-off media data.
+- New `fix_video_times.sh`: one-time rename of videos that versions before
+  3.2 archived with UTC time, so the next copy run does not duplicate them
+  (see README → Upgrading from a version before 3.2).
 
 ### Version 3.5 (December 2026) — file names
 - **Fixed**: files with `|` in their name or folder failed (it was the field

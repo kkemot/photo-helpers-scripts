@@ -206,6 +206,25 @@ LOG_DIR=/tmp/logs /path/to/scripts/manage_images.sh \
 ./remove_empty_dirs.sh --delete ./photos
 ```
 
+### Upgrading from a version before 3.2 (videos)
+
+Versions before 3.2 named videos with the UTC time from the file (1–2 hours
+too early, sometimes in the previous day's folder). Version 3.2+ uses local
+time, so a copy run over an archive made by an old version would store every
+phone video a second time. Fix the archive once before the first copy run:
+
+```bash
+# preview: lists every rename in logs/fix_video_times_*.log, changes nothing
+./fix_video_times.sh /path/to/source /path/to/archive
+
+# rename
+./fix_video_times.sh /path/to/source /path/to/archive --apply
+```
+
+Only archive files with the same content (MD5) as a video in the source are
+renamed; nothing is deleted or overwritten, other archive videos (e.g. from
+cameras that store local time) are not touched, and running it again is safe.
+
 ## Options
 
 ### manage_images.sh
