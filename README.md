@@ -108,6 +108,7 @@ LOG_DIR=/tmp/logs /path/to/scripts/manage_images.sh \
 | `--ignoreFile=P1,P2` | — | Skip files whose full path contains any of the given substrings (comma-separated, case-sensitive). Skipped files are not copied/moved and are listed in `log_ignored_files.log`. |
 | `--keepSourceTag` | off | Append a source label to the filename for known types (WhatsApp, Signal, Screenshot, etc.). Files with no matching rule stay plain `IMG_`/`VID_`. |
 | `--jobs=N\|auto` | auto | Number of parallel workers (`auto` = logical CPUs, Hyper-Threading included). Analysis is split into N chunks; copy/move work is split by target folder, so two workers never write into the same folder. Output is identical to `--jobs=1`. See [Performance](#performance). |
+| `--allow-damaged` | off | Also process files that ExifTool reports as damaged (empty, unreadable, format error, truncated). By default they stay in the source and are listed in `log_damaged_files.log`. |
 | `--exif-read=batch\|single` | batch | `batch`: one ExifTool process reads many files (fast). `single`: one ExifTool process per file (previous behaviour, ~10x slower). |
 
 **Environment variables:**
@@ -172,6 +173,7 @@ Videos: mp4, mov, avi, mkv, wmv, flv, webm, m4v, mpg, mpeg, 3gp, mts, m2ts
 - Organizes logs into dated subdirectories (logs/YYYY_MM_DD_HH_MM_SS/)
 - Generates execution status report (status.log) with timing information
 - Duplicate detection based on MD5 checksums (never overwrites — collisions get `_1`, `_2`, ... suffixes; identical MD5s are skipped)
+- Copy safety: every copy is verified (MD5) before it gets its final name, a move deletes the source only after a verified copy, existing files are never overwritten (hard link / `mv -n`), damaged or unreadable files stay in the source (`log_damaged_files.log`). Details: [DETAILS.md → Copy Safety](DETAILS.md#copy-safety)
 - Automatic EXIF date fallback hierarchy with validation
 - Detailed logging of all operations (copies, moves, skipped files, errors)
 - File path pattern filtering (`--ignoreFile`) to skip screenshots, screen captures, etc.
@@ -209,14 +211,20 @@ Measured with `./test_regressions.sh --bench-only --bench-files=1000
 200 videos, 200 MB), Intel i7-8850H in WSL2: **3 physical cores × 2 threads =
 6 logical CPUs**. Output was identical in every configuration.
 
-| `--jobs` | Analysis | Copy | Copy files/s | Speedup vs `--jobs=1` |
+| `--jobs` | Analysis | Copy v3.3 (no verification) | Copy v3.4 (verified, current) | v3.4 files/s |
 |---|---|---|---|---|
-| 1 | 5.0 s | 14.2 s | 70 | 1.0x |
-| 2 | 3.3 s | 8.0 s | 126 | 1.8x |
-| 3 (= physical cores) | 2.3 s | 6.0 s | 167 | 2.4x |
-| 4 | 1.9 s | 5.5 s | 182 | 2.6x |
-| **6 (= logical CPUs, `auto`)** | **1.8 s** | **4.5 s** | **222** | **3.2x** |
-| 12 (2× logical CPUs) | 2.1 s | 5.0 s | 202 | 2.9x |
+| 1 | 5.0 s | 14.2 s | 23-37 s | 27-43 |
+| 2 | 3.3 s | 8.0 s | 14.5 s | 69 |
+| 3 (= physical cores) | 2.3 s | 6.0 s | 9.5-11.6 s | 86-105 |
+| 4 | 1.9 s | 5.5 s | 8.7 s | 115 |
+| **6 (= logical CPUs, `auto`)** | **1.8 s** | **4.5 s** | **7.2-7.4 s** | **135-139** |
+| 12 (2× logical CPUs) | 2.1 s | 5.0 s | 8.0 s | 125 |
+
+Version 3.4 reads every copied file twice more (MD5 of source and copy) and
+places it through a hard link, so copying costs ~1.6x more time with 6 jobs.
+Ranges are from several runs (WSL timings vary, most with 1 job). Parallel
+jobs gain more in 3.4 (≈5x with 6 jobs) because checksum work spreads across
+the cores.
 
 For comparison, version 3.2 (one ExifTool process per file) needed 3 min 20 s
 for the analysis and 7 min 52 s for the copy of the same 1000 files.

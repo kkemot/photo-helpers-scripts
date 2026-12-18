@@ -187,9 +187,11 @@ make_png_unique_mtime() {
     set_mtime "$1" "$_stamp"
 }
 
+# Minimal video container: only an "ftyp" header, no dates (a 0-byte file
+# would be held back as damaged by manage_images.sh).
 make_empty_mp4() {
     local _stamp
-    : > "$1"
+    printf '\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom' > "$1"
     advance_unique_mtime_into _stamp
     set_mtime "$1" "$_stamp"
 }
@@ -472,7 +474,7 @@ gen_synology_thumbs() {
     done
 }
 
-# C22: empty .mp4 / .mov dummies — extension recognition + FileModifyDate.
+# C22: header-only .mp4 / .mov dummies (no dates) — extension recognition + FileModifyDate.
 gen_video_dummy() {
     local i
     for i in $(seq 1 12); do

@@ -90,6 +90,18 @@ JOBS_LABEL=""
 #   single — one exiftool process per file (old behaviour, slow)
 EXIF_READ_MODE="batch"
 
+# Damaged-file check (--allow-damaged turns it off): files that ExifTool cannot
+# read or reports as broken (empty, unreadable, format error, truncated) are
+# left in the source and listed in log_damaged_files.log instead of being
+# copied/moved into the collection.
+CHECK_DAMAGED="yes"
+# ExifTool warnings that mean the file itself is broken (case-insensitive ERE)
+DAMAGE_WARNING_RE='format error|truncat|corrupt|missing .*(eoi|data)|error reading|bad .*(offset|size|length)'
+
+# Directory cleaned of leftover staging files when the script exits
+CLEANUP_DIR=""
+STAGING_PREFIX=".manage_images_staging_"
+
 # Latest date accepted as valid (now + 1 day tolerance for clock/timezone skew).
 # Computed once; validate_date compares against it as a fixed-width string.
 MAX_VALID_DATE="$(date -d '+1 day' '+%Y-%m-%d %H:%M:%S')"
@@ -180,6 +192,10 @@ OPTIONS:
                             free for other work (e.g. a NAS serving files).
     --exif-read=MODE        batch (default): one exiftool process reads many files
                             single: one exiftool process per file (old, slow)
+    --allow-damaged         Do not hold back files that ExifTool reports as damaged
+                            (empty, unreadable, format error, truncated). By default
+                            such files stay in the source and are listed in
+                            log_damaged_files.log.
     --keepSourceTag         Append a label to the filename for known source types.
                             Only files matching a defined rule receive a tag —
                             unrecognised files stay plain (IMG_.../VID_...).
@@ -498,8 +514,10 @@ check_source_dir() {
 
 # Calculate MD5 of file
 get_file_md5() {
-    local file="$1"
-    md5sum "$file" 2>/dev/null | cut -d' ' -f1
+    local sum
+    sum=$(md5sum -- "$1" 2>/dev/null) || return 0
+    sum="${sum%%[[:space:]]*}"
+    printf '%s\n' "${sum#\\}"
 }
 
 # Generate unique filename if file already exists
@@ -509,9 +527,11 @@ get_file_md5() {
 #                    (the source itself, or a staged copy with EXIF already written)
 #   $3 source_file   the original source file (defaults to $2); used to detect
 #                    that the "existing" file IS the source (same inode)
+#   $4 content_md5   optional, already computed MD5 of $2
 #
 # Prints one of:
 #   <path>  free destination path
+#   UNREADABLE  the content checksum could not be computed
 #   SKIP    an identical copy (same MD5) already exists at the destination
 #   SAME    the source file itself already sits at the destination; it must
 #           be left alone (never deleted as a "duplicate" of itself)
@@ -533,12 +553,18 @@ generate_unique_path() {
         return 0
     fi
 
-    # Check MD5
-    local source_md5=$(get_file_md5 "$content_file")
+    # Check MD5. An empty checksum means the file could not be read: it is
+    # NEVER treated as equal (that would delete a source as a false duplicate).
+    local source_md5="${4:-}"
+    [ -z "$source_md5" ] && source_md5=$(get_file_md5 "$content_file")
+    if [ -z "$source_md5" ]; then
+        echo "UNREADABLE"
+        return 0
+    fi
     local target_md5=$(get_file_md5 "$target_path")
-    
+
     # If MD5 are identical, return "SKIP"
-    if [ "$source_md5" = "$target_md5" ]; then
+    if [ -n "$target_md5" ] && [ "$source_md5" = "$target_md5" ]; then
         echo "SKIP"
         return 0
     fi
@@ -557,7 +583,7 @@ generate_unique_path() {
         fi
         # Check MD5 of next file
         local existing_md5=$(get_file_md5 "${dir}/${name}_${counter}.${ext}")
-        if [ "$source_md5" = "$existing_md5" ]; then
+        if [ -n "$existing_md5" ] && [ "$source_md5" = "$existing_md5" ]; then
             echo "SKIP"
             return 0
         fi
@@ -600,17 +626,25 @@ is_video_file() {
 #       time so videos land on the same day/hour as photos. No effect on
 #       EXIF tags of images.
 EXIF_READ_ARGS=(-T -api QuickTimeUTC -d "%Y:%m:%d %H:%M:%S")
+# Error/Warning come last: ExifTool's own report about a broken file.
 EXIF_DATE_TAGS=(-DateTimeOriginal -SubSecTimeOriginal
     -CreateDate -SubSecTimeDigitized -SubSecTime
-    -MediaCreateDate -TrackCreateDate -ModifyDate)
+    -MediaCreateDate -TrackCreateDate -ModifyDate
+    -Error -Warning)
 
-# Parse one tab-separated line of the 8 EXIF_DATE_TAGS into EXIF_* globals.
+# Parse one tab-separated line of EXIF_DATE_TAGS into EXIF_* globals.
+# EXIF_ROW_FOUND=no when ExifTool returned nothing for the file (unreadable).
 set_exif_from_line() {
+    EXIF_ROW_FOUND="yes"
+    [ -z "$1" ] && EXIF_ROW_FOUND="no"
     IFS=$'\t' read -r \
         EXIF_DATETIME_ORIGINAL EXIF_SUBSEC_ORIG \
         EXIF_CREATE_DATE EXIF_SUBSEC_DIG EXIF_SUBSEC_TIME \
         EXIF_MEDIA_CREATE EXIF_TRACK_CREATE EXIF_MODIFY_DATE \
+        EXIF_ERROR EXIF_WARNING \
         <<< "$1"
+    [ "$EXIF_ERROR"   = "-" ] && EXIF_ERROR=""
+    [ "$EXIF_WARNING" = "-" ] && EXIF_WARNING=""
 
     # Normalize exiftool's missing-value marker '-' to empty string so that
     # downstream `[ -n "$x" ]` checks behave correctly.
@@ -630,6 +664,26 @@ extract_exif_dates() {
     local exif_line
     exif_line=$("$EXIFTOOL" "${EXIF_READ_ARGS[@]}" "${EXIF_DATE_TAGS[@]}" "$1" 2>/dev/null)
     set_exif_from_line "$exif_line"
+}
+
+# detect_damage FILE — uses the EXIF_* globals of FILE. Returns 0 and sets
+# DAMAGE_REASON when the file must not go into the collection.
+detect_damage() {
+    local file="$1"
+    DAMAGE_REASON=""
+    if [ ! -r "$file" ]; then
+        DAMAGE_REASON="Unreadable (no read access or I/O error)"
+    elif [ ! -s "$file" ]; then
+        DAMAGE_REASON="Empty file (0 bytes)"
+    elif [ "$EXIF_ROW_FOUND" != "yes" ]; then
+        DAMAGE_REASON="ExifTool could not read the file"
+    elif [ -n "$EXIF_ERROR" ]; then
+        DAMAGE_REASON="ExifTool error: $EXIF_ERROR"
+    elif [ -n "$EXIF_WARNING" ] && [[ "${EXIF_WARNING,,}" =~ $DAMAGE_WARNING_RE ]]; then
+        DAMAGE_REASON="ExifTool warning: $EXIF_WARNING"
+    fi
+    DAMAGE_REASON="${DAMAGE_REASON//|//}"
+    [ -n "$DAMAGE_REASON" ]
 }
 
 # Path as passed to exiftool in an argfile: relative paths get a "./" prefix
@@ -692,6 +746,13 @@ analyze_chunk() {
             set_exif_from_line "${exif_map[$REPLY]-}"
         else
             extract_exif_dates "$file"
+        fi
+
+        # Damaged / unreadable files are held back (left in the source)
+        if [ "$CHECK_DAMAGED" = "yes" ] && detect_damage "$file"; then
+            echo "$file|$DAMAGE_REASON|DAMAGED||" >> "$out"
+            echo "DAMAGED: $file : $DAMAGE_REASON" >> "$log_subdir/log_damaged_files.log"
+            continue
         fi
 
         process_exif_data "$file" "$EXIF_DATETIME_ORIGINAL" "$EXIF_SUBSEC_ORIG" \
@@ -793,6 +854,7 @@ scan_files() {
     fi
     echo "Parallel jobs:     $JOBS${JOBS_LABEL}"
     echo "EXIF read mode:    $EXIF_READ_MODE"
+    echo "Damaged files:     $([ "$CHECK_DAMAGED" = "yes" ] && echo "held back (log_damaged_files.log)" || echo "processed (--allow-damaged)")"
     echo ""
     echo "Documentation: See README.md and DETAILS.md in script directory for more information"
     echo ""
@@ -805,7 +867,7 @@ scan_files() {
     local temp_found=$(mktemp)
     local temp_file=$(mktemp)
     local temp_file_limited=$(mktemp)
-    find "$src_dir" "${FIND_PRUNE_ARGS[@]}" -o -type f "${FIND_EXT_ARGS[@]}" -print > "$temp_found"
+    find "$src_dir" "${FIND_PRUNE_ARGS[@]}" -o -type f ! -name "${STAGING_PREFIX}*" "${FIND_EXT_ARGS[@]}" -print > "$temp_found"
 
     # Drop files matching ignore patterns BEFORE applying --limit, so that
     # --limit=N really analyzes N files.
@@ -913,6 +975,14 @@ analyze_exif_dates() {
         wait_with_progress "$total" "$work" 'chunk_*.out' "${pids[@]}"
         cat "$work"/chunk_*.out > "$output_file"
         rm -rf "$work"
+    fi
+
+    # Damaged files
+    local damaged_count
+    damaged_count=$(grep -cF "|DAMAGED|" "$output_file")
+    if [ "$damaged_count" -gt 0 ]; then
+        echo ""
+        echo "Warning: $damaged_count damaged/unreadable files will NOT be copied or moved (details in $log_subdir/log_damaged_files.log)"
     fi
 
     # Show information about rejected dates
@@ -1316,11 +1386,55 @@ transfer_sidecar() {
             continue
         fi
         if [ "$task" = "move" ]; then
-            mv "$src_side" "$dst_side" 2>/dev/null && echo "SIDECAR MOVED: $src_side -> $dst_side" >> "$log"
+            mv -n -- "$src_side" "$dst_side" 2>/dev/null; [ ! -e "$src_side" ] && echo "SIDECAR MOVED: $src_side -> $dst_side" >> "$log"
         else
-            cp -p "$src_side" "$dst_side" 2>/dev/null && echo "SIDECAR COPIED: $src_side -> $dst_side" >> "$log"
+            cp -pn -- "$src_side" "$dst_side" 2>/dev/null; [ -e "$dst_side" ] && echo "SIDECAR COPIED: $src_side -> $dst_side" >> "$log"
         fi
     done
+}
+
+# place_noclobber TMP FINAL — give a staged file its final name WITHOUT ever
+# overwriting an existing file. A hard link is atomic and fails if FINAL
+# exists; on file systems without hard links "mv -n" is used.
+# Returns 0 = placed, 2 = FINAL already exists (choose another name), 1 = error.
+# After a successful hard link the staging name is queued in STAGED_DONE and
+# removed in batches by flush_staged (fewer processes; the data is already
+# safe under its final name).
+STAGED_DONE=()
+flush_staged() {
+    [ "${#STAGED_DONE[@]}" -gt 0 ] && rm -f -- "${STAGED_DONE[@]}"
+    STAGED_DONE=()
+}
+place_noclobber() {
+    local tmp="$1" final="$2"
+    if ln -- "$tmp" "$final" 2>/dev/null; then
+        STAGED_DONE+=("$tmp")
+        [ "${#STAGED_DONE[@]}" -ge 200 ] && flush_staged
+        return 0
+    fi
+    [ -e "$final" ] && return 2
+    mv -n -- "$tmp" "$final" 2>/dev/null
+    if [ ! -e "$tmp" ] && [ -e "$final" ]; then return 0; fi
+    [ -e "$final" ] && return 2
+    return 1
+}
+
+# rename_noclobber SRC FINAL — same file system move (a rename: the data is not
+# rewritten) that never overwrites FINAL. Return codes as place_noclobber.
+rename_noclobber() {
+    local src="$1" final="$2"
+    [ -e "$final" ] && return 2
+    mv -n -- "$src" "$final" 2>/dev/null
+    if [ ! -e "$src" ] && [ -e "$final" ]; then return 0; fi
+    [ -e "$final" ] && return 2
+    return 1
+}
+
+# same_filesystem A_FILE B_DIR — true if a rename from A to B is possible
+same_filesystem() {
+    local devs
+    devs=$(stat -c %d -- "$1" "$2" 2>/dev/null) || return 1
+    [ "${devs%%$'\n'*}" = "${devs##*$'\n'}" ]
 }
 
 # Persistent ExifTool process (-stay_open) used for EXIF writes, so the ~0.1 s
@@ -1401,6 +1515,13 @@ process_chunk() {
             fi
         fi
 
+        # Damaged/unreadable files stay in the source (reason in the date field)
+        if [ "$status" = "DAMAGED" ]; then
+            echo "$source_file|FAILED|Damaged: $date" >> "$status_file"
+            echo "FAILED: $source_file (damaged, left in place: $date)" >> "$failed_log"
+            continue
+        fi
+
         # Skip files without date
         if [ "$status" != "OK" ]; then
             echo "$source_file|FAILED|No EXIF date" >> "$status_file"
@@ -1424,43 +1545,90 @@ process_chunk() {
             continue
         fi
 
-        # Date parsed from the filename is written into EXIF of the DESTINATION
-        # copy only. The copy is staged next to its destination first, so the MD5
-        # duplicate check compares like with like (a destination written in an
-        # earlier run already carries the EXIF date). The source is never modified.
-        local staged=""
-        if [ "$date_source" = "Filename" ]; then
-            staged="${target_dir}/.manage_images_staging_${BASHPID}_${current}.${source_file##*.}"
-            if ! cp -p "$source_file" "$staged" 2>/dev/null; then
-                rm -f "$staged"
+        # Every copy is first written to a staging file next to its destination
+        # and verified (MD5 equal to the source) before it gets its final name;
+        # a move removes the source only after that. Only a "move" within one
+        # file system skips staging: it is a rename, the data is not rewritten.
+        # A date parsed from the filename is written into EXIF of the staged
+        # copy only, so the source is never modified and the duplicate check
+        # compares like with like.
+        local staged="" content_md5="" sums src_md5 stg_md5
+        if [ "$task" = "move" ] && [ "$date_source" != "Filename" ] && same_filesystem "$source_file" "$target_dir"; then
+            :   # plain rename, no staging; the checksum is computed only if needed
+        else
+            staged="${target_dir}/${STAGING_PREFIX}${BASHPID}_${current}.${source_file##*.}"
+            if ! cp -p -- "$source_file" "$staged" 2>/dev/null; then
+                rm -f -- "$staged"
                 echo "$source_file|FAILED|Copy error" >> "$status_file"
-                echo "FAILED: $source_file (Copy error)" >> "$failed_log"
+                echo "FAILED: $source_file (Copy error - source kept)" >> "$failed_log"
                 continue
             fi
-            exif_server_start
-            write_exif_date "$staged" "$date" "filename" "$exif_log" "$source_file"
+            # One md5sum call for both files
+            sums=$(md5sum -- "$source_file" "$staged" 2>/dev/null)
+            # (md5sum prefixes a line with "\" when the name has a backslash)
+            src_md5="${sums%%[[:space:]]*}"; src_md5="${src_md5#\\}"
+            stg_md5="${sums#*$'\n'}"; stg_md5="${stg_md5%%[[:space:]]*}"; stg_md5="${stg_md5#\\}"
+            if [ -z "$sums" ] || [ "$sums" = "${sums#*$'\n'}" ] || [ -z "$src_md5" ] || [ "$src_md5" != "$stg_md5" ]; then
+                rm -f -- "$staged"
+                echo "$source_file|FAILED|Copy verification failed (checksum mismatch or unreadable)" >> "$status_file"
+                echo "FAILED: $source_file (copy verification failed: checksum mismatch or unreadable - source kept)" >> "$failed_log"
+                continue
+            fi
+            content_md5="$src_md5"
+            if [ "$date_source" = "Filename" ]; then
+                exif_server_start
+                write_exif_date "$staged" "$date" "filename" "$exif_log" "$source_file"
+                content_md5=$(get_file_md5 "$staged")
+                if [ -z "$content_md5" ]; then
+                    rm -f -- "$staged"
+                    echo "$source_file|FAILED|Cannot read staged copy after EXIF write" >> "$status_file"
+                    echo "FAILED: $source_file (cannot read staged copy after EXIF write - source kept)" >> "$failed_log"
+                    continue
+                fi
+            fi
         fi
 
-        # Check collisions and generate unique name
-        local final_path
-        final_path=$(generate_unique_path "$new_path" "${staged:-$source_file}" "$source_file")
+        # Choose a free name (or detect an identical copy) and place the file
+        # without overwriting anything. If the chosen name gets taken in the
+        # meantime, the next free name is chosen.
+        local final_path="" op_ok="no" attempt rc
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            final_path=$(generate_unique_path "$new_path" "${staged:-$source_file}" "$source_file" "$content_md5")
+            case "$final_path" in SAME|SKIP|UNREADABLE) break ;; esac
+            if [ -n "$staged" ]; then
+                place_noclobber "$staged" "$final_path"; rc=$?
+            else
+                rename_noclobber "$source_file" "$final_path"; rc=$?
+            fi
+            if [ "$rc" -eq 0 ]; then op_ok="yes"; break; fi
+            [ "$rc" -eq 2 ] && continue
+            break
+        done
+
+        if [ "$final_path" = "UNREADABLE" ]; then
+            [ -n "$staged" ] && rm -f -- "$staged"
+            echo "$source_file|FAILED|Cannot read file (checksum failed)" >> "$status_file"
+            echo "FAILED: $source_file (checksum failed - left in place)" >> "$failed_log"
+            continue
+        fi
 
         if [ "$final_path" = "SAME" ]; then
-            [ -n "$staged" ] && rm -f "$staged"
+            [ -n "$staged" ] && rm -f -- "$staged"
             echo "$source_file|IN_PLACE|Already in place" >> "$status_file"
             echo "SKIPPED: $source_file (already in place)" >> "$skipped_log"
             continue
         fi
 
         if [ "$final_path" = "SKIP" ]; then
-            [ -n "$staged" ] && rm -f "$staged"
+            [ -n "$staged" ] && rm -f -- "$staged"
             echo "$source_file|SKIPPED|File already exists (identical MD5)" >> "$status_file"
             echo "SKIPPED: $source_file -> $new_path (identical MD5)" >> "$skipped_log"
 
             # In move mode remove source (duplicate already exists in target location).
-            # generate_unique_path guarantees the existing copy is a different file.
+            # generate_unique_path guarantees the existing copy is a different
+            # file whose readable content has the same MD5.
             if [ "$task" = "move" ]; then
-                if rm "$source_file" 2>/dev/null; then
+                if rm -- "$source_file" 2>/dev/null; then
                     echo "REMOVED: $source_file (MD5 duplicate already exists: $new_path)" >> "$removed_log"
                 else
                     echo "FAILED to remove: $source_file" >> "$removed_log"
@@ -1469,22 +1637,13 @@ process_chunk() {
             continue
         fi
 
-        # Execute operation
-        local op_ok="no"
-        if [ -n "$staged" ]; then
-            # Staged copy (with EXIF) becomes the destination file
-            if mv "$staged" "$final_path" 2>/dev/null; then
-                op_ok="yes"
-                if [ "$task" = "move" ] && ! rm "$source_file" 2>/dev/null; then
-                    echo "WARNING: $source_file copied to $final_path but could not be removed from source" >> "$failed_log"
-                fi
-            else
-                rm -f "$staged"
+        if [ "$op_ok" != "yes" ]; then
+            [ -n "$staged" ] && rm -f -- "$staged"
+        elif [ "$task" = "move" ] && [ -n "$staged" ]; then
+            # The verified copy is in place: only now remove the source
+            if ! rm -- "$source_file" 2>/dev/null; then
+                echo "WARNING: $source_file copied to $final_path but could not be removed from source" >> "$failed_log"
             fi
-        elif [ "$task" = "copy" ]; then
-            cp -p "$source_file" "$final_path" 2>/dev/null && op_ok="yes"
-        else
-            mv "$source_file" "$final_path" 2>/dev/null && op_ok="yes"
         fi
 
         if [ "$op_ok" = "yes" ]; then
@@ -1504,6 +1663,7 @@ process_chunk() {
         fi
     done < "$exif_data"
 
+    flush_staged
     exif_server_stop
 }
 
@@ -1697,9 +1857,13 @@ display_statistics() {
     echo "Date information:"
     local with_date=$(grep -cF "|OK|" "$exif_data")
     local without_date=$(grep -cF "|NONE|" "$exif_data")
+    local damaged=$(grep -cF "|DAMAGED|" "$exif_data")
     printf "  Files with date (ready to process): %5d (%.1f%%)\n" "$with_date" "$(awk "BEGIN {printf \"%.1f\", $with_date * 100 / $total_count}")"
     if [ $without_date -gt 0 ]; then
         printf "  Files WITHOUT date (skipped):             %5d (%.1f%%)\n" "$without_date" "$(awk "BEGIN {printf \"%.1f\", $without_date * 100 / $total_count}")"
+    fi
+    if [ $damaged -gt 0 ]; then
+        printf "  Damaged/unreadable (held back):           %5d (%.1f%%)\n" "$damaged" "$(awk "BEGIN {printf \"%.1f\", $damaged * 100 / $total_count}")"
     fi
     
     # Statistics by date source
@@ -1738,6 +1902,16 @@ display_statistics() {
 # ====================================
 # MAIN
 # ====================================
+
+# Remove the lock and any staging file left by an interrupted copy/move.
+# Staging files are only partial/unplaced copies; the source is still intact.
+cleanup_on_exit() {
+    [ -n "$LOCK_FILE" ] && rm -f -- "$LOCK_FILE"
+    if [ -n "$CLEANUP_DIR" ] && [ -d "$CLEANUP_DIR" ]; then
+        find "$CLEANUP_DIR" -type f -name "${STAGING_PREFIX}*" -delete 2>/dev/null
+    fi
+    return 0
+}
 
 main() {
     # ====================================
@@ -1797,6 +1971,10 @@ main() {
                 ;;
             --exif-read=*)
                 EXIF_READ_MODE="${1#*=}"
+                shift
+                ;;
+            --allow-damaged)
+                CHECK_DAMAGED="no"
                 shift
                 ;;
             --ignoreFile=*)
@@ -1918,8 +2096,9 @@ main() {
         exit 1
     }
 
-    trap "rm -f '$LOCK_FILE'" EXIT
-    trap "rm -f '$LOCK_FILE'; exit 130" INT TERM
+    case "$task" in copy|move) CLEANUP_DIR="$output_dir" ;; esac
+    trap cleanup_on_exit EXIT
+    trap 'cleanup_on_exit; exit 130' INT TERM
 
     # Check requirements
     check_exiftool

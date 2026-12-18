@@ -239,6 +239,7 @@ target_directory/
 | `log_rejected_dates.log` | Files with invalid or missing dates |
 | `log_exif_updates.log` | Files where dates written to EXIF |
 | `log_ignored_files.log` | Files skipped due to `--ignoreFile` pattern match (not copied/moved) |
+| `log_damaged_files.log` | Damaged/unreadable files held back in the source (see Copy Safety) |
 
 ### Duplicate Handling
 
@@ -247,6 +248,32 @@ The script uses MD5 checksums to detect duplicate files:
 - If target file exists with identical content (same MD5): SKIP
 - If target file exists but content differs: Rename with suffix `_1`, `_2`, etc.
 - In move mode: Source duplicates automatically removed after verification
+- A file whose checksum cannot be computed (unreadable) is NEVER considered a
+  duplicate: it stays where it is and is reported as an error.
+
+### Copy Safety
+
+Two photos taken in the same second, or a damaged copy of a photo, can never
+replace a photo that is already in the collection:
+
+1. **Never overwrite.** A file gets its final name through a hard link (atomic,
+   fails if the name exists) or `mv -n` on file systems without hard links.
+   If the name was taken in the meantime, the next free `_N` name is used.
+2. **Verified copies.** Every copy is written to a hidden staging file
+   (`.manage_images_staging_*`) next to its destination, and its MD5 must equal
+   the source before it gets its final name. In move mode the source is
+   deleted only after that. A move within one file system is a rename (the
+   data is not rewritten) and needs no copy.
+3. **Damaged files are held back.** Files that are empty, unreadable, or that
+   ExifTool reports as broken (`File format error`, `JPEG format error`,
+   truncated/corrupted data) stay in the source and are listed in
+   `log_damaged_files.log`. `--allow-damaged` turns this off.
+   Limits: ExifTool reads metadata, it does not decode the image. Flipped bits
+   inside the picture data, or a file cut off near its very end, are not
+   detected.
+4. **Interrupted runs.** Staging files are removed when the script exits
+   (also on Ctrl+C), are never scanned as photos, and a leftover one is
+   removed on the next run. The source is untouched until its copy is verified.
 
 ### Supported Formats
 
@@ -731,6 +758,26 @@ File extensions are matched case-insensitively:
 ---
 
 ## Version History
+
+### Version 3.4 (December 2026) — copy safety
+- **Fixed (data loss)**: in move mode a source file was deleted as an "MD5
+  duplicate" when neither it nor the existing destination file could be read
+  (both checksums empty, so "equal"). An empty checksum now never matches.
+- **Verified copies**: each copy is checked (MD5) before it gets its final
+  name; a move deletes the source only after a verified copy (a move across
+  file systems used to be `mv` = copy + delete without verification).
+- **No overwrite**: files are placed with a hard link / `mv -n`, so an existing
+  file can never be replaced, even if the name is taken by another program
+  between the check and the write.
+- **Damaged files held back**: empty, unreadable or broken files (ExifTool
+  error / format-error warning) stay in the source, listed in
+  `log_damaged_files.log`; new option `--allow-damaged`.
+- Leftover staging files from an interrupted run are ignored and removed.
+- Cost: every copied file is read twice for verification; copy of 1000 files
+  with 6 jobs went from 4.5 s to ~7 s (see README Performance).
+- `test_regressions.sh`: 5 new test groups (unreadable files, simulated
+  corrupted copy, move across file systems, no-overwrite, damaged files,
+  staging leftovers).
 
 ### Version 3.3 (December 2026) — performance
 - **Batch EXIF reading** (`--exif-read=batch`, default): one ExifTool process

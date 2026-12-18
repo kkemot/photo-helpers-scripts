@@ -390,6 +390,113 @@ test_limit_after_ignore() {
 
 # A corpus that exercises name collisions, MD5 duplicates, filename dates,
 # videos and many target folders — used to compare execution modes.
+# -----------------------------------------------------------------------------
+# Copy safety: unreadable files, copy verification, no overwrite, damaged files
+# -----------------------------------------------------------------------------
+
+test_unreadable_never_duplicate() {
+    section "unreadable files are never treated as duplicates"
+    if [ "$(id -u)" -eq 0 ]; then info "skipped: running as root (chmod 000 has no effect)"; return; fi
+    local d="$WORK/unreadable"
+    mkdir -p "$d/src"
+    printf 'photo-A' > "$d/src/holiday.jpg"; touch -d '2023-10-15 10:10:10' "$d/src/holiday.jpg"
+    run_manage --task=copy --allow-damaged "$d/src" "$d/out"
+    local target; target=$(find "$d/out" -name '*.jpg' | head -1)
+    # different photo, same date and name; both files unreadable
+    printf 'OTHER-photo-B' > "$d/src/holiday.jpg"; touch -d '2023-10-15 10:10:10' "$d/src/holiday.jpg"
+    chmod 000 "$d/src/holiday.jpg" "$target"
+    run_manage --task=move --allow-damaged "$d/src" "$d/out"
+    chmod 644 "$d/src/holiday.jpg" "$target" 2>/dev/null
+    assert_exists "$d/src/holiday.jpg" "unreadable source is NOT deleted as a duplicate"
+    assert_eq "$(cat "$d/src/holiday.jpg" 2>/dev/null)" "OTHER-photo-B" "source content intact"
+    assert_eq "$(cat "$target")" "photo-A" "existing destination file intact"
+}
+
+test_copy_verification() {
+    section "a copy that does not match the source is rejected (source kept)"
+    local d="$WORK/verify" fake="$WORK/fakebin"
+    mkdir -p "$fake"
+    # md5sum that reports a wrong checksum for staged copies = simulated corrupted copy
+    cat > "$fake/md5sum" <<'FAKE'
+#!/bin/bash
+# real checksums, except for staging files (= the copy came out different)
+/usr/bin/md5sum "$@" | sed -E 's/^[0-9a-f]{32}(  .*\/\.manage_images_staging_)/00000000000000000000000000000000\1/'
+exit "${PIPESTATUS[0]}"
+FAKE
+    chmod +x "$fake/md5sum"
+    make_jpeg "$d/src/a.jpg" "2023:05:05 10:00:00"
+    make_jpeg_variant "$d/src/b.jpg" 7; "$EXIFTOOL" -q -overwrite_original -DateTimeOriginal="2023:05:06 10:00:00" "$d/src/b.jpg"
+    local before_a before_b; before_a=$(md5 "$d/src/a.jpg"); before_b=$(md5 "$d/src/b.jpg")
+    PATH="$fake:$PATH" run_manage --task=copy "$d/src" "$d/out_copy"
+    assert_eq "$(count_files "$d/out_copy")" "0" "copy: nothing placed when verification fails"
+    # move to another file system (copy + delete): source must survive
+    local other=""
+    if [ -d /dev/shm ] && [ -w /dev/shm ]; then other=$(mktemp -d /dev/shm/mi_verify.XXXXXX); fi
+    if [ -n "$other" ] && [ "$(stat -c %d "$d/src")" != "$(stat -c %d "$other")" ]; then
+        PATH="$fake:$PATH" run_manage --task=move "$d/src" "$other/out"
+        assert_eq "$(md5 "$d/src/a.jpg")" "$before_a" "move across file systems: source kept when verification fails"
+        assert_eq "$(count_files "$other/out")" "0" "move across file systems: nothing placed"
+        run_manage --task=move "$d/src" "$other/out"
+        assert_eq "$(count_files "$d/src" -name '*.jpg')" "0" "move across file systems: sources removed after verified copy"
+        assert_eq "$(md5 "$other/out/2023/05/06/IMG_20230506_100000.jpg")" "$before_b" "move across file systems: content identical"
+    else
+        info "move across file systems not tested (no second file system at /dev/shm)"
+    fi
+    [ -n "$other" ] && rm -rf "$other"
+    assert_eq "$(find "$d" -name '.manage_images_staging_*' | wc -l)" "0" "no staging files left behind"
+}
+
+test_no_overwrite_primitives() {
+    section "placing a file never overwrites an existing one"
+    local d="$WORK/noclobber" lib="$WORK/noclobber/lib.sh"
+    mkdir -p "$d"
+    { echo 'STAGED_DONE=()'
+      awk '/^flush_staged\(\) \{/,/^}/; /^place_noclobber\(\) \{/,/^}/; /^rename_noclobber\(\) \{/,/^}/' "$MANAGE"; } > "$lib"
+    # shellcheck disable=SC1090
+    . "$lib"
+    printf 'new' > "$d/tmp1"; printf 'existing' > "$d/final"
+    place_noclobber "$d/tmp1" "$d/final"; assert_eq "$?" "2" "place: reports existing name"
+    assert_eq "$(cat "$d/final")" "existing" "place: existing file untouched"
+    assert_exists "$d/tmp1" "place: staged file kept for the next name"
+    place_noclobber "$d/tmp1" "$d/final_1"; assert_eq "$?" "0" "place: free name used"
+    flush_staged
+    assert_eq "$(cat "$d/final_1")" "new" "place: content correct"; assert_missing "$d/tmp1" "place: staged file gone"
+    printf 'src' > "$d/src1"
+    rename_noclobber "$d/src1" "$d/final"; assert_eq "$?" "2" "rename: reports existing name"
+    assert_eq "$(cat "$d/final")" "existing" "rename: existing file untouched"
+    assert_exists "$d/src1" "rename: source kept"
+}
+
+test_damaged_files_held_back() {
+    section "damaged files stay in the source (--allow-damaged lets them through)"
+    local d="$WORK/damaged" good="$WORK/damaged/good.jpg"
+    make_jpeg "$good" "2023:07:07 07:07:07"
+    mkdir -p "$d/src"
+    cp -p "$good" "$d/src/ok.jpg"
+    : > "$d/src/empty.jpg"
+    head -c 4000 /dev/urandom > "$d/src/garbage.jpg"
+    head -c 100 "$good" > "$d/src/truncated.jpg"
+    run_manage --task=move "$d/src" "$d/out"
+    assert_exists "$d/out/2023/07/07/IMG_20230707_070707.jpg" "good photo moved"
+    assert_eq "$(count_files "$d/src" -name '*.jpg')" "3" "3 damaged files left in source"
+    assert_eq "$(count_files "$d/out" -name '*.jpg')" "1" "no damaged file in the collection"
+    assert_eq "$(cat "$WORK"/logs/logs/*/log_damaged_files.log 2>/dev/null | grep -c "$d/src")" "3" "damaged files listed in log_damaged_files.log"
+    run_manage --task=copy --allow-damaged "$d/src" "$d/out2"
+    assert_eq "$(count_files "$d/out2" -name '*.jpg')" "3" "--allow-damaged: damaged files processed"
+}
+
+test_staging_leftover() {
+    section "leftover staging file of an interrupted run is ignored and removed"
+    local d="$WORK/leftover"
+    make_jpeg "$d/IMG_20231015_101010.jpg"
+    mkdir -p "$d/2023/10/15"
+    head -c 50 "$d/IMG_20231015_101010.jpg" > "$d/2023/10/15/.manage_images_staging_999_1.jpg"
+    run_manage --task=move "$d" "$d"
+    assert_eq "$(find "$d" -name '.manage_images_staging_*' | wc -l)" "0" "staging leftover removed"
+    assert_eq "$(count_files "$d" -name '*.jpg')" "1" "leftover not processed as a photo"
+    assert_exists "$d/2023/10/15/IMG_20231015_101010.jpg" "real photo placed"
+}
+
 build_mode_corpus() {
     local d="$1" i
     for i in 1 2 3 4 5 6 7 8; do
@@ -813,6 +920,11 @@ test_video_utc
 test_source_tags
 test_xmp_sidecars
 test_limit_after_ignore
+test_unreadable_never_duplicate
+test_copy_verification
+test_no_overwrite_primitives
+test_damaged_files_held_back
+test_staging_leftover
 test_parallel_matches_sequential
 test_jobs_validation
 test_cleanup_protects_data
