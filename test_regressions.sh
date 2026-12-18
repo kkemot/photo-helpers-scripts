@@ -474,7 +474,7 @@ test_damaged_files_held_back() {
     mkdir -p "$d/src"
     cp -p "$good" "$d/src/ok.jpg"
     : > "$d/src/empty.jpg"
-    head -c 4000 /dev/urandom > "$d/src/garbage.jpg"
+    printf 'not a picture %.0s' $(seq 1 200) > "$d/src/garbage.jpg"   # text, not a JPEG
     head -c 100 "$good" > "$d/src/truncated.jpg"
     run_manage --task=move "$d/src" "$d/out"
     assert_exists "$d/out/2023/07/07/IMG_20230707_070707.jpg" "good photo moved"
@@ -495,6 +495,39 @@ test_staging_leftover() {
     assert_eq "$(find "$d" -name '.manage_images_staging_*' | wc -l)" "0" "staging leftover removed"
     assert_eq "$(count_files "$d" -name '*.jpg')" "1" "leftover not processed as a photo"
     assert_exists "$d/2023/10/15/IMG_20231015_101010.jpg" "real photo placed"
+}
+
+test_pipe_in_names() {
+    section "file and folder names with '|' are processed"
+    local d="$WORK/pipe"
+    make_jpeg "$d/src/a|b/IMG_20230808_080808 x|y.jpg"
+    make_jpeg_variant "$d/src/c|d.jpg" 11; "$EXIFTOOL" -q -overwrite_original -DateTimeOriginal="2023:08:09 09:09:09" "$d/src/c|d.jpg"
+    run_manage --task=move "$d/src" "$d/out"
+    assert_exists "$d/out/2023/08/08/IMG_20230808_080808.jpg" "filename date from a name with '|'"
+    assert_exists "$d/out/2023/08/09/IMG_20230809_090909.jpg" "EXIF date of a file with '|'"
+    assert_eq "$(count_files "$d/src")" "0" "nothing left in source"
+}
+
+test_extension_case() {
+    section ".JPG and .jpg are one name: lower-case extension, no duplicates"
+    local d="$WORK/extcase"
+    make_jpeg "$d/src/a/P1.JPG" "2023:09:09 09:09:09"
+    mkdir -p "$d/src/b"; cp -p "$d/src/a/P1.JPG" "$d/src/b/p1.jpg"   # same photo, lower-case name
+    make_jpeg_variant "$d/src/c/P2.JPG" 12; "$EXIFTOOL" -q -overwrite_original -DateTimeOriginal="2023:09:09 09:09:09" "$d/src/c/P2.JPG"
+    run_manage --task=copy "$d/src" "$d/out"
+    assert_exists "$d/out/2023/09/09/IMG_20230909_090909.jpg" "new file gets a lower-case extension"
+    assert_exists "$d/out/2023/09/09/IMG_20230909_090909_1.jpg" "different photo, same second: _1"
+    assert_eq "$(count_files "$d/out")" "2" "identical .JPG/.jpg pair stored once"
+
+    # an older collection that already holds the photo as .JPG
+    mkdir -p "$d/old/2023/09/09"
+    cp -p "$d/src/a/P1.JPG" "$d/old/2023/09/09/IMG_20230909_090909.JPG"
+    run_manage --task=copy "$d/src/a" "$d/old"
+    run_manage --task=copy "$d/src/b" "$d/old"
+    assert_eq "$(count_files "$d/old")" "1" "existing .JPG recognised as the same photo"
+    run_manage --task=move "$d/old" "$d/old"
+    assert_exists "$d/old/2023/09/09/IMG_20230909_090909.JPG" "in-place move leaves an existing .JPG untouched"
+    assert_eq "$(count_files "$d/old")" "1" "in-place move: nothing lost or duplicated"
 }
 
 build_mode_corpus() {
@@ -925,6 +958,8 @@ test_copy_verification
 test_no_overwrite_primitives
 test_damaged_files_held_back
 test_staging_leftover
+test_pipe_in_names
+test_extension_case
 test_parallel_matches_sequential
 test_jobs_validation
 test_cleanup_protects_data

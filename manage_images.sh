@@ -98,6 +98,10 @@ CHECK_DAMAGED="yes"
 # ExifTool warnings that mean the file itself is broken (case-insensitive ERE)
 DAMAGE_WARNING_RE='format error|truncat|corrupt|missing .*(eoi|data)|error reading|bad .*(offset|size|length)'
 
+# Field separator of the internal work files (analysis results, status).
+# ASCII "unit separator" (0x1F): unlike "|" it does not occur in file names.
+SEP=$'\x1f'
+
 # Directory cleaned of leftover staging files when the script exits
 CLEANUP_DIR=""
 STAGING_PREFIX=".manage_images_staging_"
@@ -537,60 +541,57 @@ get_file_md5() {
 #           be left alone (never deleted as a "duplicate" of itself)
 generate_unique_path() {
     local target_path="$1"
-    local source_file="${3:-$2}"
     local content_file="$2"
-
-    # If file doesn't exist, return original path
-    if [ ! -f "$target_path" ]; then
-        echo "$target_path"
-        return 0
-    fi
-
-    # The source is already at the destination (source dir == target dir,
-    # or target dir nested inside source dir on a re-run)
-    if [ "$source_file" -ef "$target_path" ]; then
-        echo "SAME"
-        return 0
-    fi
-
-    # Check MD5. An empty checksum means the file could not be read: it is
-    # NEVER treated as equal (that would delete a source as a false duplicate).
+    local source_file="${3:-$2}"
     local source_md5="${4:-}"
-    [ -z "$source_md5" ] && source_md5=$(get_file_md5 "$content_file")
-    if [ -z "$source_md5" ]; then
-        echo "UNREADABLE"
-        return 0
-    fi
-    local target_md5=$(get_file_md5 "$target_path")
 
-    # If MD5 are identical, return "SKIP"
-    if [ -n "$target_md5" ] && [ "$source_md5" = "$target_md5" ]; then
-        echo "SKIP"
-        return 0
-    fi
-    
-    # Files are different - generate unique name with suffix _1, _2, etc.
-    local dir=$(dirname "$target_path")
-    local filename=$(basename "$target_path")
-    local name="${filename%.*}"
-    local ext="${filename##*.}"
-    
-    local counter=1
-    while [ -f "${dir}/${name}_${counter}.${ext}" ]; do
-        if [ "$source_file" -ef "${dir}/${name}_${counter}.${ext}" ]; then
-            echo "SAME"
-            return 0
-        fi
-        # Check MD5 of next file
-        local existing_md5=$(get_file_md5 "${dir}/${name}_${counter}.${ext}")
-        if [ -n "$existing_md5" ] && [ "$source_md5" = "$existing_md5" ]; then
-            echo "SKIP"
+    local dir="${target_path%/*}" filename="${target_path##*/}"
+    local name="${filename%.*}" ext="${filename##*.}"
+    local src_ext="${source_file##*.}"
+
+    # For every candidate name (name, name_1, name_2, ...) the file may already
+    # exist with the extension in another case (IMG_x.JPG from an older run or
+    # camera): all those variants count as the same name.
+    local counter=0 base v w found existing_md5 checked
+    while :; do
+        if [ "$counter" -eq 0 ]; then base="${dir}/${name}"; else base="${dir}/${name}_${counter}"; fi
+        found=0
+        checked=()
+        for v in "${base}.${ext}" "${base}.${ext^^}" "${base}.${src_ext}"; do
+            [ -f "$v" ] || continue
+            # skip a variant already seen (same name, or the same file on a
+            # case-insensitive file system)
+            for w in "${checked[@]}"; do [ "$v" -ef "$w" ] && continue 2; done
+            checked+=("$v")
+            found=1
+
+            # The source is already at the destination (source dir == target
+            # dir, or target dir nested inside source dir on a re-run)
+            if [ "$source_file" -ef "$v" ]; then
+                echo "SAME"
+                return 0
+            fi
+
+            # Compare content. An empty checksum means the file could not be
+            # read: it is NEVER treated as equal (that would delete a source
+            # as a false duplicate).
+            [ -z "$source_md5" ] && source_md5=$(get_file_md5 "$content_file")
+            if [ -z "$source_md5" ]; then
+                echo "UNREADABLE"
+                return 0
+            fi
+            existing_md5=$(get_file_md5 "$v")
+            if [ -n "$existing_md5" ] && [ "$source_md5" = "$existing_md5" ]; then
+                echo "SKIP"
+                return 0
+            fi
+        done
+        if [ "$found" -eq 0 ]; then
+            echo "${base}.${ext}"
             return 0
         fi
         counter=$((counter + 1))
     done
-    
-    echo "${dir}/${name}_${counter}.${ext}"
 }
 
 # Check if file is video
@@ -630,7 +631,7 @@ EXIF_READ_ARGS=(-T -api QuickTimeUTC -d "%Y:%m:%d %H:%M:%S")
 EXIF_DATE_TAGS=(-DateTimeOriginal -SubSecTimeOriginal
     -CreateDate -SubSecTimeDigitized -SubSecTime
     -MediaCreateDate -TrackCreateDate -ModifyDate
-    -Error -Warning)
+    -Error -Warning -MIMEType)
 
 # Parse one tab-separated line of EXIF_DATE_TAGS into EXIF_* globals.
 # EXIF_ROW_FOUND=no when ExifTool returned nothing for the file (unreadable).
@@ -641,10 +642,11 @@ set_exif_from_line() {
         EXIF_DATETIME_ORIGINAL EXIF_SUBSEC_ORIG \
         EXIF_CREATE_DATE EXIF_SUBSEC_DIG EXIF_SUBSEC_TIME \
         EXIF_MEDIA_CREATE EXIF_TRACK_CREATE EXIF_MODIFY_DATE \
-        EXIF_ERROR EXIF_WARNING \
+        EXIF_ERROR EXIF_WARNING EXIF_MIME \
         <<< "$1"
     [ "$EXIF_ERROR"   = "-" ] && EXIF_ERROR=""
     [ "$EXIF_WARNING" = "-" ] && EXIF_WARNING=""
+    [ "$EXIF_MIME"    = "-" ] && EXIF_MIME=""
 
     # Normalize exiftool's missing-value marker '-' to empty string so that
     # downstream `[ -n "$x" ]` checks behave correctly.
@@ -681,8 +683,11 @@ detect_damage() {
         DAMAGE_REASON="ExifTool error: $EXIF_ERROR"
     elif [ -n "$EXIF_WARNING" ] && [[ "${EXIF_WARNING,,}" =~ $DAMAGE_WARNING_RE ]]; then
         DAMAGE_REASON="ExifTool warning: $EXIF_WARNING"
+    elif [ -n "$EXIF_MIME" ] && [[ "$EXIF_MIME" != image/* && "$EXIF_MIME" != video/* ]]; then
+        # e.g. a broken ".jpg" whose bytes look like MP3 or text
+        DAMAGE_REASON="Not a photo or video (content detected as $EXIF_MIME)"
     fi
-    DAMAGE_REASON="${DAMAGE_REASON//|//}"
+    DAMAGE_REASON="${DAMAGE_REASON//$SEP/ }"
     [ -n "$DAMAGE_REASON" ]
 }
 
@@ -750,7 +755,7 @@ analyze_chunk() {
 
         # Damaged / unreadable files are held back (left in the source)
         if [ "$CHECK_DAMAGED" = "yes" ] && detect_damage "$file"; then
-            echo "$file|$DAMAGE_REASON|DAMAGED||" >> "$out"
+            echo "$file${SEP}$DAMAGE_REASON${SEP}DAMAGED${SEP}${SEP}" >> "$out"
             echo "DAMAGED: $file : $DAMAGE_REASON" >> "$log_subdir/log_damaged_files.log"
             continue
         fi
@@ -796,8 +801,10 @@ generate_new_path() {
         prefix="VID"
     fi
     
-    # Get extension
+    # Get extension, always lower case (IMG_x.JPG and IMG_x.jpg are one name,
+    # so the same photo is never stored twice with differently cased extensions)
     local ext="${file##*.}"
+    ext="${ext,,}"
     
     # Optional source tag (e.g. "Screenshot", "Signal", "WA")
     local tag=""
@@ -913,7 +920,7 @@ scan_files() {
     
     # Process files (if task is set)
     if [ -n "$task" ] && [ "$task" != "dry-run" ]; then
-        local files_to_process=$(grep -c "|OK|" "$temp_exif")
+        local files_to_process=$(grep -c "${SEP}OK${SEP}" "$temp_exif")
         echo ""
         if [ "$file_count" -gt 0 ]; then
             echo "Files to process: $files_to_process of $file_count analyzed ($(awk "BEGIN {printf \"%.1f\", $files_to_process * 100 / $file_count}")%)"
@@ -979,7 +986,7 @@ analyze_exif_dates() {
 
     # Damaged files
     local damaged_count
-    damaged_count=$(grep -cF "|DAMAGED|" "$output_file")
+    damaged_count=$(grep -cF "${SEP}DAMAGED${SEP}" "$output_file")
     if [ "$damaged_count" -gt 0 ]; then
         echo ""
         echo "Warning: $damaged_count damaged/unreadable files will NOT be copied or moved (details in $log_subdir/log_damaged_files.log)"
@@ -1363,9 +1370,9 @@ process_exif_data() {
     # Generate new path
     if [ -n "$date" ]; then
         local new_path=$(generate_new_path "$full_path" "$date" "$output_dir")
-        echo "$full_path|$date|OK|$new_path|$date_source" >> "$output_file"
+        echo "$full_path${SEP}$date${SEP}OK${SEP}$new_path${SEP}$date_source" >> "$output_file"
     else
-        echo "$full_path||NONE||" >> "$output_file"
+        echo "$full_path${SEP}${SEP}NONE${SEP}${SEP}" >> "$output_file"
     fi
 }
 
@@ -1504,7 +1511,7 @@ process_chunk() {
     : > "$status_file"
 
     local source_file date status new_path date_source
-    while IFS='|' read -r source_file date status new_path date_source; do
+    while IFS="$SEP" read -r source_file date status new_path date_source; do
         current=$((current + 1))
         if [ "$show_progress" = "yes" ]; then
             percent=$((current * 100 / total))
@@ -1517,14 +1524,14 @@ process_chunk() {
 
         # Damaged/unreadable files stay in the source (reason in the date field)
         if [ "$status" = "DAMAGED" ]; then
-            echo "$source_file|FAILED|Damaged: $date" >> "$status_file"
+            echo "$source_file${SEP}FAILED${SEP}Damaged: $date" >> "$status_file"
             echo "FAILED: $source_file (damaged, left in place: $date)" >> "$failed_log"
             continue
         fi
 
         # Skip files without date
         if [ "$status" != "OK" ]; then
-            echo "$source_file|FAILED|No EXIF date" >> "$status_file"
+            echo "$source_file${SEP}FAILED${SEP}No EXIF date" >> "$status_file"
             echo "FAILED: $source_file (No EXIF date)" >> "$failed_log"
             continue
         fi
@@ -1532,7 +1539,7 @@ process_chunk() {
         # Create target directory
         local target_dir="${new_path%/*}"
         if ! mkdir -p "$target_dir" 2>/dev/null; then
-            echo "$source_file|FAILED|Cannot create directory: $target_dir" >> "$status_file"
+            echo "$source_file${SEP}FAILED${SEP}Cannot create directory: $target_dir" >> "$status_file"
             echo "FAILED: $source_file (Cannot create directory: $target_dir)" >> "$failed_log"
             continue
         fi
@@ -1540,7 +1547,7 @@ process_chunk() {
         # The source already sits exactly at its destination (e.g. source dir ==
         # target dir): nothing to do, and it must NOT be treated as a duplicate.
         if [ "$source_file" -ef "$new_path" ]; then
-            echo "$source_file|IN_PLACE|Already in place" >> "$status_file"
+            echo "$source_file${SEP}IN_PLACE${SEP}Already in place" >> "$status_file"
             echo "SKIPPED: $source_file (already in place)" >> "$skipped_log"
             continue
         fi
@@ -1559,7 +1566,7 @@ process_chunk() {
             staged="${target_dir}/${STAGING_PREFIX}${BASHPID}_${current}.${source_file##*.}"
             if ! cp -p -- "$source_file" "$staged" 2>/dev/null; then
                 rm -f -- "$staged"
-                echo "$source_file|FAILED|Copy error" >> "$status_file"
+                echo "$source_file${SEP}FAILED${SEP}Copy error" >> "$status_file"
                 echo "FAILED: $source_file (Copy error - source kept)" >> "$failed_log"
                 continue
             fi
@@ -1570,7 +1577,7 @@ process_chunk() {
             stg_md5="${sums#*$'\n'}"; stg_md5="${stg_md5%%[[:space:]]*}"; stg_md5="${stg_md5#\\}"
             if [ -z "$sums" ] || [ "$sums" = "${sums#*$'\n'}" ] || [ -z "$src_md5" ] || [ "$src_md5" != "$stg_md5" ]; then
                 rm -f -- "$staged"
-                echo "$source_file|FAILED|Copy verification failed (checksum mismatch or unreadable)" >> "$status_file"
+                echo "$source_file${SEP}FAILED${SEP}Copy verification failed (checksum mismatch or unreadable)" >> "$status_file"
                 echo "FAILED: $source_file (copy verification failed: checksum mismatch or unreadable - source kept)" >> "$failed_log"
                 continue
             fi
@@ -1581,7 +1588,7 @@ process_chunk() {
                 content_md5=$(get_file_md5 "$staged")
                 if [ -z "$content_md5" ]; then
                     rm -f -- "$staged"
-                    echo "$source_file|FAILED|Cannot read staged copy after EXIF write" >> "$status_file"
+                    echo "$source_file${SEP}FAILED${SEP}Cannot read staged copy after EXIF write" >> "$status_file"
                     echo "FAILED: $source_file (cannot read staged copy after EXIF write - source kept)" >> "$failed_log"
                     continue
                 fi
@@ -1607,21 +1614,21 @@ process_chunk() {
 
         if [ "$final_path" = "UNREADABLE" ]; then
             [ -n "$staged" ] && rm -f -- "$staged"
-            echo "$source_file|FAILED|Cannot read file (checksum failed)" >> "$status_file"
+            echo "$source_file${SEP}FAILED${SEP}Cannot read file (checksum failed)" >> "$status_file"
             echo "FAILED: $source_file (checksum failed - left in place)" >> "$failed_log"
             continue
         fi
 
         if [ "$final_path" = "SAME" ]; then
             [ -n "$staged" ] && rm -f -- "$staged"
-            echo "$source_file|IN_PLACE|Already in place" >> "$status_file"
+            echo "$source_file${SEP}IN_PLACE${SEP}Already in place" >> "$status_file"
             echo "SKIPPED: $source_file (already in place)" >> "$skipped_log"
             continue
         fi
 
         if [ "$final_path" = "SKIP" ]; then
             [ -n "$staged" ] && rm -f -- "$staged"
-            echo "$source_file|SKIPPED|File already exists (identical MD5)" >> "$status_file"
+            echo "$source_file${SEP}SKIPPED${SEP}File already exists (identical MD5)" >> "$status_file"
             echo "SKIPPED: $source_file -> $new_path (identical MD5)" >> "$skipped_log"
 
             # In move mode remove source (duplicate already exists in target location).
@@ -1649,16 +1656,16 @@ process_chunk() {
         if [ "$op_ok" = "yes" ]; then
             transfer_sidecar "$source_file" "$final_path" "$task" "$processed_log"
             if [ "$task" = "copy" ]; then
-                echo "$source_file|COPIED|$final_path" >> "$status_file"
+                echo "$source_file${SEP}COPIED${SEP}$final_path" >> "$status_file"
                 echo "COPIED: [$date_source] $date : $source_file -> $final_path" >> "$processed_log"
             else
-                echo "$source_file|MOVED|$final_path" >> "$status_file"
+                echo "$source_file${SEP}MOVED${SEP}$final_path" >> "$status_file"
                 echo "MOVED: [$date_source] $date : $source_file -> $final_path" >> "$processed_log"
             fi
         else
             local op_name="Copy"
             [ "$task" = "move" ] && op_name="Move"
-            echo "$source_file|FAILED|$op_name error" >> "$status_file"
+            echo "$source_file${SEP}FAILED${SEP}$op_name error" >> "$status_file"
             echo "FAILED: $source_file ($op_name error)" >> "$failed_log"
         fi
     done < "$exif_data"
@@ -1675,7 +1682,7 @@ process_files() {
     local total
     total=$(wc -l < "$exif_data")
     local with_date
-    with_date=$(grep -cF "|OK|" "$exif_data")
+    with_date=$(grep -cF "${SEP}OK${SEP}" "$exif_data")
     [ "$total" -eq 0 ] && total=1
 
     echo ""
@@ -1710,7 +1717,7 @@ process_files() {
         # A new folder goes to the worker with the fewest files so far.
         local work
         work=$(mktemp -d)
-        awk -F'|' -v n="$jobs" -v dir="$work" '
+        awk -F"$SEP" -v n="$jobs" -v dir="$work" '
             {
                 d = $4; sub(/\/[^\/]*$/, "", d)
                 if ($3 != "OK") w = 0
@@ -1734,11 +1741,11 @@ process_files() {
     fi
 
     local copied moved skipped in_place removed failed
-    copied=$(grep -cF "|COPIED|" "$status_file")
-    moved=$(grep -cF "|MOVED|" "$status_file")
-    skipped=$(grep -cF "|SKIPPED|" "$status_file")
-    in_place=$(grep -cF "|IN_PLACE|" "$status_file")
-    failed=$(grep -cF "|FAILED|" "$status_file")
+    copied=$(grep -cF "${SEP}COPIED${SEP}" "$status_file")
+    moved=$(grep -cF "${SEP}MOVED${SEP}" "$status_file")
+    skipped=$(grep -cF "${SEP}SKIPPED${SEP}" "$status_file")
+    in_place=$(grep -cF "${SEP}IN_PLACE${SEP}" "$status_file")
+    failed=$(grep -cF "${SEP}FAILED${SEP}" "$status_file")
     removed=0
     [ -f "$removed_log" ] && removed=$(grep -c "^REMOVED:" "$removed_log")
 
@@ -1793,7 +1800,7 @@ process_files() {
     if [ $skipped -gt 0 ]; then
         echo ""
         echo "Examples of skipped files (first 5):"
-        grep -F "|SKIPPED|" "$status_file" | head -5 | while IFS='|' read -r file status reason; do
+        grep -F "${SEP}SKIPPED${SEP}" "$status_file" | head -5 | while IFS="$SEP" read -r file status reason; do
             printf "  %s\n" "$file"
         done
     fi
@@ -1801,7 +1808,7 @@ process_files() {
     if [ $failed -gt 0 ]; then
         echo ""
         echo "Error examples (first 5):"
-        grep -F "|FAILED|" "$status_file" | head -5 | while IFS='|' read -r file status reason; do
+        grep -F "${SEP}FAILED${SEP}" "$status_file" | head -5 | while IFS="$SEP" read -r file status reason; do
             printf "  %-30s : %s\n" "${file##*/}" "$reason"
         done
     fi
@@ -1855,9 +1862,9 @@ display_statistics() {
     # EXIF statistics
     echo ""
     echo "Date information:"
-    local with_date=$(grep -cF "|OK|" "$exif_data")
-    local without_date=$(grep -cF "|NONE|" "$exif_data")
-    local damaged=$(grep -cF "|DAMAGED|" "$exif_data")
+    local with_date=$(grep -cF "${SEP}OK${SEP}" "$exif_data")
+    local without_date=$(grep -cF "${SEP}NONE${SEP}" "$exif_data")
+    local damaged=$(grep -cF "${SEP}DAMAGED${SEP}" "$exif_data")
     printf "  Files with date (ready to process): %5d (%.1f%%)\n" "$with_date" "$(awk "BEGIN {printf \"%.1f\", $with_date * 100 / $total_count}")"
     if [ $without_date -gt 0 ]; then
         printf "  Files WITHOUT date (skipped):             %5d (%.1f%%)\n" "$without_date" "$(awk "BEGIN {printf \"%.1f\", $without_date * 100 / $total_count}")"
@@ -1870,7 +1877,7 @@ display_statistics() {
     if [ $with_date -gt 0 ]; then
         echo ""
         echo "Breakdown by date source:"
-        grep -F "|OK|" "$exif_data" | cut -d'|' -f5 | sort | uniq -c | sort -rn | while read count source; do
+        grep -F "${SEP}OK${SEP}" "$exif_data" | cut -d"$SEP" -f5 | sort | uniq -c | sort -rn | while read count source; do
             if [ -n "$source" ]; then
                 printf "  %-25s : %5d files (%.1f%%)\n" "$source" "$count" "$(awk "BEGIN {printf \"%.1f\", $count * 100 / $with_date}")"
             fi
@@ -1880,7 +1887,7 @@ display_statistics() {
     # Example files with dates
     echo ""
     echo "Example files with EXIF date (first 10):"
-    grep -F "|OK|" "$exif_data" | head -10 | while IFS='|' read -r file date status new_path source; do
+    grep -F "${SEP}OK${SEP}" "$exif_data" | head -10 | while IFS="$SEP" read -r file date status new_path source; do
         local basename=$(basename "$file")
         printf "  %-30s : %s [%s] -> %s\n" "$basename" "$date" "$source" "$new_path"
     done
@@ -1889,7 +1896,7 @@ display_statistics() {
     if [ $without_date -gt 0 ]; then
         echo ""
         echo "Example files WITHOUT EXIF date (first 10):"
-        grep -F "|NONE|" "$exif_data" | head -10 | while IFS='|' read -r file date status new_path source; do
+        grep -F "${SEP}NONE${SEP}" "$exif_data" | head -10 | while IFS="$SEP" read -r file date status new_path source; do
             local basename=$(basename "$file")
             printf "  %-20s : [NO DATE] : %s\n" "$basename" "$file"
         done

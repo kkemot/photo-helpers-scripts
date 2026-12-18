@@ -266,12 +266,21 @@ replace a photo that is already in the collection:
    data is not rewritten) and needs no copy.
 3. **Damaged files are held back.** Files that are empty, unreadable, or that
    ExifTool reports as broken (`File format error`, `JPEG format error`,
-   truncated/corrupted data) stay in the source and are listed in
-   `log_damaged_files.log`. `--allow-damaged` turns this off.
+   truncated/corrupted data), and files whose content is not a photo or video
+   at all (e.g. a ".jpg" that is really MP3 data or text, by MIME type) stay in
+   the source and are listed in `log_damaged_files.log`. `--allow-damaged`
+   turns this off.
    Limits: ExifTool reads metadata, it does not decode the image. Flipped bits
    inside the picture data, or a file cut off near its very end, are not
    detected.
-4. **Interrupted runs.** Staging files are removed when the script exits
+4. **Extension case.** New files always get a lower-case extension
+   (`IMG_..._HHMMSS.jpg`, also from `.JPG`). When checking names and
+   duplicates, an existing `IMG_x.JPG` (older run, other tool) counts as the
+   same name as `IMG_x.jpg`, so the same photo is never stored twice and
+   existing files are not renamed.
+5. **Any file name.** Internal work files use the 0x1F separator, so names
+   containing `|` (or spaces, quotes) are processed normally.
+6. **Interrupted runs.** Staging files are removed when the script exits
    (also on Ctrl+C), are never scanned as photos, and a leftover one is
    removed on the next run. The source is untouched until its copy is verified.
 
@@ -758,6 +767,18 @@ File extensions are matched case-insensitively:
 ---
 
 ## Version History
+
+### Version 3.5 (December 2026) — file names
+- **Fixed**: files with `|` in their name or folder failed (it was the field
+  separator of the internal work files); the separator is now 0x1F.
+- **Fixed**: the same photo as `.JPG` and `.jpg` was stored twice. New files
+  get a lower-case extension, and an existing `IMG_x.JPG` is recognised as the
+  same name (identical content → skipped, other content → `_1`; an in-place
+  move leaves it untouched).
+- Damaged-file check also holds back files whose content is not a photo or
+  video (MIME type, e.g. MP3 or text data with a `.jpg` extension).
+- `test_regressions.sh`: tests for `|` in names and extension case
+  (98 assertions).
 
 ### Version 3.4 (December 2026) — copy safety
 - **Fixed (data loss)**: in move mode a source file was deleted as an "MD5
