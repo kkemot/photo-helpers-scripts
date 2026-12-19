@@ -674,7 +674,25 @@ adjust_video_times() {
     [[ "$raw" == 0000* ]] && return 0
 
     VIDEO_TIME_ZONE="UTC"
-    if [ -n "$EXIF_MAKE" ] && [[ "${EXIF_MAKE,,}" =~ $LOCAL_TIME_MAKERS_RE ]]; then
+    # A file name with the recording time (VID_YYYYMMDD_HHMMSS, given by the
+    # phone in local time) that matches the stored value converted from UTC is
+    # the strongest evidence: UTC, whatever the file's modification time says
+    # (phone backups can carry a modification time shifted by an hour).
+    local name="${1##*/}" name_utc=0
+    if [[ "$name" =~ (^|[^0-9])((19|20)[0-9]{2})([0-9]{2})([0-9]{2})_([0-9]{2})([0-9]{2})([0-9]{2})([^0-9]|$) ]]; then
+        local n ru rl
+        epoch_of "${BASH_REMATCH[2]}:${BASH_REMATCH[4]}:${BASH_REMATCH[5]} ${BASH_REMATCH[6]}:${BASH_REMATCH[7]}:${BASH_REMATCH[8]}"; n="$REPLY"
+        epoch_of "$raw" utc; ru="$REPLY"
+        epoch_of "$raw"; rl="$REPLY"
+        if [ -n "$n" ] && [ -n "$ru" ] && [ -n "$rl" ]; then
+            local du=$(( n - ru )) dl=$(( n - rl ))
+            du=${du#-}; dl=${dl#-}
+            [ "$du" -le 600 ] && [ "$dl" -gt 600 ] && name_utc=1
+        fi
+    fi
+    if [ "$name_utc" = 1 ]; then
+        :
+    elif [ -n "$EXIF_MAKE" ] && [[ "${EXIF_MAKE,,}" =~ $LOCAL_TIME_MAKERS_RE ]]; then
         VIDEO_TIME_ZONE="local"
     elif [[ "$EXIF_FILE_MODIFY" =~ ^[0-9]{4}:[0-9]{2}:[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2} ]]; then
         local m rl ru dl du

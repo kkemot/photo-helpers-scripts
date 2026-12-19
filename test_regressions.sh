@@ -575,7 +575,16 @@ test_video_time_zone_rule() {
     # no evidence at all (copied file): UTC, as the QuickTime spec says
     make_mp4 "$d/src/copied.mp4" "$((t + 120))"; touch -d "2026-01-01 12:00:00" "$d/src/copied.mp4"
 
+    # phone backup whose file time is shifted by an hour (= stored value read as
+    # local): the phone's own name VID_<local time> shows the value is UTC
+    make_mp4 "$d/src/VID_20140711_131500.mp4" "$((t + 62))"; touch -d "@$((t + 62 - 7200))" "$d/src/VID_20140711_131500.mp4"
+    # a name equal to the stored value (e.g. given by an old version) proves nothing
+    make_mp4 "$d/src2/VID_20140711_111700.mp4" "$((t + 160))"; touch -d "@$((t + 160 - 7200 + 1))" "$d/src2/VID_20140711_111700.mp4"
+
     TZ="UTC-2" run_manage --task=copy "$d/src" "$d/out"
+    assert_exists "$d/out/2014/07/11/VID_20140711_131522.mp4" "phone name with local time beats a shifted file time: UTC"
+    TZ="UTC-2" run_manage --task=copy "$d/src2" "$d/out2"
+    assert_exists "$d/out2/2014/07/11/VID_20140711_111700.mp4" "name equal to the stored value: file time decides (local)"
     assert_exists "$d/out/2014/07/11/VID_20140711_131420.mp4" "phone video: UTC converted to local"
     assert_exists "$d/out/2014/07/11/VID_20140711_111450.mp4" "file time shows local time: kept"
     assert_exists "$d/out/2014/07/11/VID_20140711_111520.mp4" "camera maker (NIKON): local time kept"

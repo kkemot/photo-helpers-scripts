@@ -865,6 +865,11 @@ File extensions are matched case-insensitively:
   videos, "NOT copied/moved, left in source"), their reasons with counts,
   the first 5 with full paths and the path of `log_damaged_files.log`;
   "Errors" counts only other failures.
+- **Fixed**: a phone video whose backup copy had its modification time
+  shifted by an hour was taken for local time. A file name with the
+  recording time (`VID_YYYYMMDD_HHMMSS`) that matches the stored value
+  converted from UTC now decides: UTC. A name equal to the stored value
+  (e.g. given by an old version) proves nothing and the other rules apply.
 - **New**: `extract_damaged.sh` moves damaged files out of the archive to a
   separate folder (same relative path), with a report (size, MD5, kind of
   damage) and a preview by default. Detection is done by `manage_images.sh`;

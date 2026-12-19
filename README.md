@@ -308,7 +308,10 @@ flowchart TD
     LOC["<b>Local time</b> - keep as is<br/>VID_..._111420.mp4"]
     UTC["<b>UTC</b> - convert to local<br/>11:14 UTC = 13:14 (UTC+2)<br/>VID_..._131420.mp4"]
 
-    V --> MK
+    NM{"Phone name VID_..._131420<br/>= stored time converted from UTC?"}
+    V --> NM
+    NM -- yes --> UTC
+    NM -- no --> MK
     MK -- yes --> LOC
     MK -- no --> FT
     FT -- yes --> LOC
@@ -322,14 +325,15 @@ flowchart TD
 
 | Device (examples) | Stores | Recognized by | Result |
 |---|---|---|---|
-| Android phones, iPhone | UTC | default | converted to local time |
+| Android phones, iPhone | UTC | name `VID_<local time>` or default | converted to local time |
 | Nikon / Canon / Sony camera | local time | camera maker | kept |
 | Older phones that store local time | local time | file modification time | kept |
 | File copied without its original time | unknown | default | treated as UTC |
 
 QuickTime videos (MP4/MOV) store their date in UTC by the spec, and phones do
 so. Many cameras store local time instead. For each video the script keeps
-the stored time as local time when the camera maker is known to store local
+the stored time as UTC when the phone's own file name (`VID_YYYYMMDD_HHMMSS`)
+shows the converted time; otherwise it keeps the stored time as local time when the camera maker is known to store local
 time (Nikon, Canon, Sony, Panasonic, Olympus, Fujifilm, ...) or when the
 file's own modification time matches the stored value read as local time;
 otherwise it converts from UTC. The statistics show the rule applied per file
