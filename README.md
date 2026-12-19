@@ -11,7 +11,6 @@ This toolkit contains these utilities:
 1. **manage_images.sh** - Organizes photo and video files into a YYYY/MM/DD directory structure
 2. **remove_empty_dirs.sh** - Cleans up empty directories left after file organization
 3. **extract_damaged.sh** - Moves damaged files out of an archive into a separate folder, with a report
-4. **fix_video_times.sh** - One-off fix of videos archived by versions before 3.2 with UTC time in the name
 
 For detailed information on how each script works, functionality, and troubleshooting, see [DETAILS.md](DETAILS.md).
 
@@ -241,50 +240,14 @@ LOG_DIR=/tmp/logs /path/to/scripts/manage_images.sh \
 ./remove_empty_dirs.sh --delete ./photos
 ```
 
-### Upgrading from a version before 3.2 (videos)
+### Fixing an archive made by an older version
 
 Versions before 3.2 named videos with the UTC time from the file (1–2 hours
-too early, sometimes in the previous day's folder). Version 3.2+ uses local
-time, so a copy run over an archive made by an old version would store every
-phone video a second time. Fix the archive once before the first copy run:
-
-```bash
-# preview: lists every rename in logs/fix_video_times_*.log, changes nothing
-./fix_video_times.sh /path/to/source /path/to/archive
-
-# rename
-./fix_video_times.sh /path/to/source /path/to/archive --apply
-```
-
-```mermaid
-flowchart TD
-    S["🎬 Video in SOURCE<br/>CreateDate 18:35:28 UTC<br/>= 19:35:28 local"]
-    OLD["Name an old version gave it in the archive<br/>2025/12/13/VID_20251213_<b>183528</b>.mp4"]
-    SAME{"That file exists<br/>with the same size and MD5?"}
-    FREE{"New name<br/>VID_20251213_<b>193528</b>.mp4<br/>free?"}
-    NO1["Not touched<br/>(not found / other video)"]
-    NO2["Not touched<br/>(name taken)"]
-    OK["✅ Renamed<br/>(only with --apply)"]
-
-    S --> OLD --> SAME
-    SAME -- no --> NO1
-    SAME -- yes --> FREE
-    FREE -- no --> NO2
-    FREE -- yes --> OK
-
-    classDef ok fill:#dcfce7,stroke:#16a34a,color:#111
-    classDef skip fill:#f3f4f6,stroke:#6b7280,color:#111
-    class OK ok
-    class NO1,NO2 skip
-```
-
-Only archive files with the same content (MD5) as a video in the source are
-renamed; nothing is deleted or overwritten, other archive videos (e.g. from
-cameras that store local time) are not touched, and running it again is safe.
-
-Archive files whose source is gone (older imports) are fixed by organizing the
-archive in place with the same script. Do it a folder at a time: the preview
-lists every planned change, `--task=move` applies it.
+too early, sometimes in the previous day's folder), and older versions kept
+identical copies as `_1`, `_2`. A copy run of the current version over such an
+archive would store those videos a second time. Fix the archive once by
+organizing it in place with `manage_images.sh` — a folder at a time, preview
+first:
 
 ```bash
 # preview for one year: logs/<date>/log_planned_changes.log, changes nothing
@@ -294,9 +257,37 @@ lists every planned change, `--task=move` applies it.
 ./manage_images.sh --task=move /path/to/archive/2014 /path/to/archive
 ```
 
-Files already at their correct name stay untouched. A file whose identical copy
-(same MD5) already has the correct name is a duplicate: `--task=move` deletes
-it, the preview lists it as `DUPLICATE` together with the copy that stays.
+```mermaid
+flowchart TD
+    F["🎬 File in the archive<br/>2014/07/11/VID_20140711_<b>111420</b>.mp4"]
+    D["Date found by the usual rules<br/>11:14 UTC = <b>13:14</b> local"]
+    N{"Correct name<br/>VID_20140711_<b>131420</b>.mp4"}
+    SAME["Already the correct name<br/>untouched"]
+    FREE["✅ Renamed"]
+    DUP["Identical file (MD5) already<br/>has the correct name:<br/>this copy is deleted"]
+    NEXT["Other file has that name:<br/>gets the next free number _1"]
+
+    F --> D --> N
+    N -- "same as now" --> SAME
+    N -- "name free" --> FREE
+    N -- "taken, same content" --> DUP
+    N -- "taken, other content" --> NEXT
+
+    classDef ok fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef skip fill:#f3f4f6,stroke:#6b7280,color:#111
+    classDef warn fill:#fef3c7,stroke:#d97706,color:#111
+    class FREE ok
+    class SAME,NEXT skip
+    class DUP warn
+```
+
+- Only identical files (same MD5) are deleted, always keeping one copy; the
+  preview lists each as `DUPLICATE` together with the copy that stays.
+- Damaged files are left where they are.
+- The video time rule uses the file's modification time as evidence. A copy
+  of the archive made by an old version (e.g. a mirror) may have lost the
+  original modification times: fix the main archive first and compare the
+  mirror's preview with it before applying.
 
 ### Video time (UTC or local)
 

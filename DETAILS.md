@@ -7,7 +7,6 @@ Complete reference for both scripts in the Photo and Video Organization Toolkit.
 - [manage_images.sh](#manage_imagesh)
 - [remove_empty_dirs.sh](#remove_empty_dirsh)
 - [extract_damaged.sh](#extract_damagedsh)
-- [fix_video_times.sh](#fix_video_timessh)
 - [Processing Workflows](#processing-workflows)
 - [Testing Guide](#testing-guide)
 - [Troubleshooting](#troubleshooting)
@@ -536,28 +535,6 @@ files again); the script refuses to run otherwise.
 
 ---
 
-## fix_video_times.sh
-
-One-off fix for archives made by versions before 3.2, which named phone
-videos with the UTC time. Diagram:
-[README → Upgrading from a version before 3.2](README.md#upgrading-from-a-version-before-32-videos).
-
-```bash
-./fix_video_times.sh SOURCE ARCHIVE            # preview
-./fix_video_times.sh SOURCE ARCHIVE --apply    # rename
-```
-
-For every video in SOURCE whose UTC and local time differ, it looks in
-ARCHIVE for the name an old version gave it (UTC time, UTC day folder). Only
-a file with the same size and MD5 is renamed to the local-time name (moving
-to the right day folder if needed). Nothing is deleted or overwritten; a
-taken name is reported and skipped. Log: `logs/fix_video_times_<date>.log`.
-
-Videos whose source is gone are fixed by organizing the archive in place:
-`manage_images.sh --task=move ARCHIVE/YEAR ARCHIVE` (preview first).
-
----
-
 ## Processing Workflows
 
 ### Complete Organization Workflow
@@ -865,6 +842,10 @@ File extensions are matched case-insensitively:
   videos, "NOT copied/moved, left in source"), their reasons with counts,
   the first 5 with full paths and the path of `log_damaged_files.log`;
   "Errors" counts only other failures.
+- **Removed** `fix_video_times.sh`: organizing the archive in place with
+  `manage_images.sh --task=move ARCHIVE ARCHIVE` (preview first) does the same
+  with the per-file time rule, also without the source (README → Fixing an
+  archive made by an older version).
 - **Fixed**: a phone video whose backup copy had its modification time
   shifted by an hour was taken for local time. A file name with the
   recording time (`VID_YYYYMMDD_HHMMSS`) that matches the stored value
@@ -891,7 +872,7 @@ File extensions are matched case-insensitively:
 - Panasonic RAW `.rw2` added to the supported image formats.
 - New `fix_video_times.sh`: one-time rename of videos that versions before
   3.2 archived with UTC time, so the next copy run does not duplicate them
-  (see README → Upgrading from a version before 3.2).
+  (removed in 3.7, see README → Fixing an archive made by an older version).
 
 ### Version 3.5 (December 2026) — file names
 - **Fixed**: files with `|` in their name or folder failed (it was the field

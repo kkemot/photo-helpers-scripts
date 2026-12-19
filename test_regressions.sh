@@ -526,30 +526,6 @@ CFG
     assert_eq "$(bash -c ". '$fn'; is_benign_warning 'JPEG format error' || echo damage")" "damage" "format error is damage"
 }
 
-test_fix_video_times() {
-    section "fix_video_times.sh: old UTC video names in the archive are renamed, nothing duplicated"
-    local d="$WORK/fixvid" t
-    t=$(date -u -d "2023-07-15 12:30:00" +%s)
-    make_mp4 "$d/src/VID_20230715_143000.mp4" "$t"
-    # archive as written by versions before 3.2 (UTC time in the name)
-    local utc_name; utc_name="VID_$(date -u -d "@$t" +%Y%m%d_%H%M%S).mp4"
-    local utc_dir;  utc_dir="$d/arch/$(date -u -d "@$t" +%Y/%m/%d)"
-    mkdir -p "$utc_dir"; cp -p "$d/src/VID_20230715_143000.mp4" "$utc_dir/$utc_name"
-    local loc_name; loc_name="VID_$(TZ=UTC-2 date -d "@$t" +%Y%m%d_%H%M%S).mp4"
-    local loc_dir;  loc_dir="$d/arch/$(TZ=UTC-2 date -d "@$t" +%Y/%m/%d)"
-    # an unrelated archive video that must not be touched
-    make_mp4 "$d/arch/2019/05/05/VID_20190505_101010.mp4" "$(date -u -d "2019-05-05 10:10:10" +%s)"
-
-    (cd "$WORK" && TZ=UTC-2 "$SCRIPT_DIR/fix_video_times.sh" "$d/src" "$d/arch" >/dev/null 2>&1)
-    assert_exists "$utc_dir/$utc_name" "preview changes nothing"
-    (cd "$WORK" && TZ=UTC-2 "$SCRIPT_DIR/fix_video_times.sh" "$d/src" "$d/arch" --apply >/dev/null 2>&1)
-    assert_exists "$loc_dir/$loc_name" "archive video renamed to local time (UTC+2)"
-    assert_missing "$utc_dir/$utc_name" "old UTC name gone"
-    assert_exists "$d/arch/2019/05/05/VID_20190505_101010.mp4" "unrelated archive video untouched"
-    TZ="UTC-2" run_manage --task=copy "$d/src" "$d/arch"
-    assert_eq "$(count_files "$d/arch")" "2" "next copy run adds no duplicate"
-}
-
 test_rw2_raw() {
     section "Panasonic RAW (.RW2) is found and organized by its EXIF date"
     local d="$WORK/rw2" sample="$SCRIPT_DIR/Image-ExifTool/t/images/Panasonic.rw2"
@@ -1165,7 +1141,6 @@ test_copy_verification
 test_no_overwrite_primitives
 test_damaged_files_held_back
 test_benign_warnings
-test_fix_video_times
 test_rw2_raw
 test_video_time_zone_rule
 test_preview_plan
