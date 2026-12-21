@@ -39,10 +39,12 @@ the name, and the camera photo gets its date from EXIF.
 ## Quick start
 
 ```bash
-chmod +x *.sh
-./manage_images.sh /path/to/photos /path/to/archive               # preview, changes nothing
-./manage_images.sh --task=copy /path/to/photos /path/to/archive   # copy and sort
+curl -fsSLO https://raw.githubusercontent.com/kkemot/photo-helpers-scripts/main/manage_images.sh
+bash manage_images.sh /path/to/photos /path/to/archive               # preview, changes nothing
+bash manage_images.sh --task=copy /path/to/photos /path/to/archive   # copy and sort
 ```
+
+Other ways to get the scripts: [Installation](#installation).
 
 ## Tested on
 
@@ -51,6 +53,24 @@ chmod +x *.sh
 | Synology DSM 7.4 (x86-64), Task Scheduler | 4.4 | 13.43 |
 | Ubuntu (GitHub Actions, every push) | 5.2 | latest |
 | Ubuntu in WSL2 | 5.3 | 13.69 |
+
+## Compared with Phockup
+
+[Phockup](https://github.com/ivandokov/phockup) is a mature, cross-platform
+Python tool with the same goal. This toolkit is an out-of-the-box
+alternative for a NAS:
+
+| | Phockup | This toolkit |
+|---|---|---|
+| Needs | Python 3 and ExifTool (or Docker, snap, Homebrew) | only `bash`; ExifTool is downloaded on first run |
+| Default run | copies files (`--dry-run` to preview) | preview, nothing changes |
+| Dates from file names | one custom `--regex` | built in: phones, WhatsApp, Signal, Facebook, screenshots, camera apps |
+| Video time | as stored in the file (shifted only by a `TimeZone` tag) | UTC from phones, local time from cameras, per file |
+| Damaged files | no separate check | held back and reported |
+| Synology | via Docker | runs directly from the Task Scheduler |
+
+Choose Phockup for Windows or macOS, or a Docker setup; choose this toolkit
+for a NAS archive fed by phones and messengers.
 
 ## Overview
 
@@ -210,12 +230,33 @@ flowchart LR
 
 ### Installation
 
-```bash
-# 1. Make scripts executable (only needed once)
-chmod +x manage_images.sh remove_empty_dirs.sh
+Get the scripts in one of three ways:
 
-# 2. Test run — no files are changed (dry-run is the default).
-#    ExifTool is auto-downloaded (exiftool.org / SourceForge) on first run if missing.
+```bash
+# A. curl — e.g. on a Synology NAS over SSH; run it again later to update
+mkdir -p /volume1/scripts && cd /volume1/scripts
+for f in manage_images.sh remove_empty_dirs.sh extract_damaged.sh; do
+    curl -fsSL -o "$f" "https://raw.githubusercontent.com/kkemot/photo-helpers-scripts/main/$f"
+done
+
+# B. git
+git clone https://github.com/kkemot/photo-helpers-scripts.git
+cd photo-helpers-scripts
+```
+
+C. ZIP: on GitHub choose **Code → Download ZIP**, unpack it and copy the
+`.sh` files to the NAS (e.g. with File Station).
+
+Run a script with `bash` — this works without changing permissions and is
+the form to use in the DSM Task Scheduler — or make it executable once:
+
+```bash
+# test run — no files are changed (dry-run is the default).
+# ExifTool is auto-downloaded (exiftool.org / SourceForge) on first run if missing.
+bash manage_images.sh /path/to/source /path/to/target
+
+# the same, as an executable
+chmod +x *.sh
 ./manage_images.sh /path/to/source /path/to/target
 ```
 
