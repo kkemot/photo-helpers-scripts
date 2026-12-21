@@ -1,0 +1,19 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck (errors only)
+        run: shellcheck --severity=error *.sh
+
+      - name: Regression tests (ExifTool is downloaded and SHA-256 verified)
+        run: ./test_regressions.sh
