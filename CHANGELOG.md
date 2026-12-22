@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### compress_videos.sh
+- New: compresses large camera videos to H.265 on the Intel GPU (ffmpeg in a
+  Docker image of a fixed version) before they go into the archive.
+  Resolution, frame rate, metadata and file date stay as recorded; the result
+  must get the same archive name and be at least 10% smaller. Preview by
+  default; originals are kept in `done/`.
+
 ## 3.7 — December 2026
 
 ### manage_images.sh

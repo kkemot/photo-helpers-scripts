@@ -79,6 +79,7 @@ This toolkit contains these utilities:
 1. **manage_images.sh** - Organizes photo and video files into a YYYY/MM/DD directory structure
 2. **remove_empty_dirs.sh** - Cleans up empty directories left after file organization
 3. **extract_damaged.sh** - Moves damaged files out of an archive into a separate folder, with a report
+4. **compress_videos.sh** - Compresses large camera videos to H.265 before they go into the archive, keeping their metadata
 
 For detailed information on how each script works, functionality, and troubleshooting, see [DETAILS.md](DETAILS.md).
 
@@ -199,12 +200,14 @@ Details: [DETAILS.md → Copy Safety](DETAILS.md#copy-safety).
 flowchart LR
     PH[("📱 Phone backups<br/>homes/USER/Photos")]
     IMP[("📥 Other imports<br/>USB drive, camera card")]
+    TC[("🎬 TO_COMPRESS<br/>large camera videos")]
     ARCH[("🗄️ ARCHIVE<br/>YYYY/MM/DD")]
     MIR[("🛡️ MIRROR<br/>second copy")]
     DMG[("⚠️ DAMAGED<br/>outside the archive")]
 
     PH -- "manage_images.sh --task=copy<br/>daily" --> ARCH
     IMP -- "manage_images.sh<br/>--task=copy or move" --> ARCH
+    TC -- "compress_videos.sh --apply<br/>result -> COMPRESSED" --> IMP
     ARCH -- "manage_images.sh --task=copy<br/>monthly" --> MIR
     ARCH -- "extract_damaged.sh --apply" --> DMG
     DMG -. "undo: manage_images.sh<br/>--task=move --allow-damaged" .-> ARCH
@@ -212,7 +215,7 @@ flowchart LR
     classDef store fill:#f3f4f6,stroke:#6b7280,color:#111
     classDef safe fill:#dcfce7,stroke:#16a34a,color:#111
     classDef warn fill:#fef3c7,stroke:#d97706,color:#111
-    class PH,IMP,ARCH store
+    class PH,IMP,TC,ARCH store
     class MIR safe
     class DMG warn
 ```
@@ -486,6 +489,71 @@ mistake) use the ordinary move:
 ./manage_images.sh --task=move --allow-damaged /path/to/DAMAGED /path/to/archive
 ```
 
+### Compressing camera videos
+
+Videos straight from a camera are large (a 4K Nikon clip: about 150 Mb/s,
+1 GB a minute). `compress_videos.sh` encodes them to H.265 (HEVC) with the
+Intel GPU of the NAS before they go into the archive. Resolution, frame rate
+and bit depth stay as recorded; the camera metadata (make, model, dates, GPS,
+rotation) and the file date are copied from the original, so the video gets
+the same archive name as the original would.
+
+Put the videos into a holding folder that `manage_images.sh` skips, e.g.
+`IMPORTER/TO_COMPRESS` with `--ignoreFile=/TO_COMPRESS/`:
+
+```bash
+# preview: videos, target bitrate and estimated size; changes nothing
+bash compress_videos.sh /volume1/IMPORTER/TO_COMPRESS
+
+# compress: result -> /volume1/IMPORTER/COMPRESSED, original -> TO_COMPRESS/done/
+sudo bash compress_videos.sh --apply /volume1/IMPORTER/TO_COMPRESS
+```
+
+```mermaid
+flowchart LR
+    TC[("🎬 TO_COMPRESS")]
+    ENC["<b>1. Encode</b> H.265 on the GPU<br/>ffmpeg in Docker, fixed image version<br/>same resolution and frame rate"]
+    META["<b>2. Metadata</b><br/>make, model, dates, GPS,<br/>rotation, file date"]
+    CHK{"<b>3. Check</b><br/>same length?<br/>same archive name?"}
+    GAIN{"at least<br/>10% smaller?"}
+    OUT[("📥 COMPRESSED<br/>result")]
+    DONE[("✅ TO_COMPRESS/done<br/>original")]
+    FAIL[("⚠️ TO_COMPRESS/failed<br/>original")]
+    ORIG[("📥 COMPRESSED<br/>original unchanged")]
+
+    TC --> ENC --> META --> CHK
+    CHK -- no --> FAIL
+    CHK -- yes --> GAIN
+    GAIN -- yes --> OUT
+    GAIN -- yes --> DONE
+    GAIN -- no --> ORIG
+
+    classDef safe fill:#dcfce7,stroke:#16a34a,color:#111
+    classDef warn fill:#fef3c7,stroke:#d97706,color:#111
+    class OUT,DONE,ORIG safe
+    class FAIL warn
+```
+
+- **Nothing is deleted or overwritten.** The originals of compressed videos
+  wait in `TO_COMPRESS/done/`; delete them when you have checked the results.
+- **Quality** (`--quality`, video bitrate at up to 30 fps):
+
+  | Level | 4K | 1440p | 1080p | 720p |
+  |---|---|---|---|---|
+  | standard | 25 | 16 | 10 | 5 Mb/s |
+  | **high** (default) | 35 | 22 | 14 | 7 Mb/s |
+  | max | 50 | 32 | 20 | 10 Mb/s |
+
+  ×1.5 above 40 fps, never above 70% of the original bitrate. Audio: AAC is
+  kept, anything else (e.g. camera PCM) becomes AAC 256 kb/s.
+- **Example** (DS425+, 4K Nikon clip of 58 s): `high` gives 1.11 GB -> 261 MB
+  in about 4 minutes. `max` gives 372 MB with only a slightly better picture:
+  the GPU encoder, not the bitrate, sets the limit.
+- **Requirements:** Docker (run as root, e.g. a Task Scheduler task as user
+  `root`) and an Intel GPU with working drivers (`/dev/dri/renderD128`). The
+  ffmpeg image has a fixed version (`--image=` to change it). Without a NAS:
+  `--ffmpeg=PATH` uses a local ffmpeg (`--hw=qsv` for Intel Quick Sync).
+
 ## Options
 
 ### manage_images.sh
@@ -549,6 +617,19 @@ mistake) use the ordinary move:
 | `--delete` | dry-run | Actually delete empty directories (default is preview only) |
 | `--min-depth=N` | 1 | Skip directories shallower than N levels |
 
+### compress_videos.sh
+
+`compress_videos.sh [OPTIONS] SOURCE_DIR [OUTPUT_DIR]` (OUTPUT_DIR default: `COMPRESSED` next to SOURCE_DIR)
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--apply` | preview | Compress; result -> OUTPUT_DIR, original -> SOURCE_DIR/done/ |
+| `--quality=LEVEL` | high | `standard`, `high` or `max` (bitrate table above) |
+| `--bitrate=MBPS` | — | Fixed video bitrate in Mb/s instead of `--quality` |
+| `--preset=NAME` | medium | Encoder speed/quality: `veryfast` … `slow` |
+| `--image=NAME` | fixed version | Docker image with ffmpeg |
+| `--ffmpeg=PATH`, `--hw=qsv` | Docker | Local ffmpeg instead of Docker; `qsv` = Intel Quick Sync |
+
 ---
 
 ## Supported Formats
@@ -579,6 +660,7 @@ Videos: mp4, mov, avi, mkv, wmv, flv, webm, m4v, mpg, mpeg, 3gp, mts, m2ts
 - Standard Unix tools: `find`, `md5sum`, `stat`, `awk`, `sed`
 - For auto-download: `curl` or `wget`, plus `tar`
 - For the integration test (`test_manage_images.sh`): additionally `base64`, `date -d`, `touch -t`
+- For `compress_videos.sh`: Docker and an Intel GPU (`/dev/dri`), or a local ffmpeg
 
 ## Disclaimer
 
@@ -601,9 +683,14 @@ cd /volume1/scripts && bash manage_images.sh --task=copy --limit=200000 \
     --ignoreFile=Screenshot_,Paint_ --keepSourceTag \
     /volume1/photo/ARCHIVE /volume1/MIRROR/ARCHIVE
 
-# a folder for one-off imports (USB, camera card): move, then tidy up
-cd /volume1/scripts && bash manage_images.sh --task=move /volume1/IMPORTER /volume1/photo/ARCHIVE \
+# a folder for one-off imports (USB, camera card): move, then tidy up;
+# videos waiting in TO_COMPRESS are skipped
+cd /volume1/scripts && bash manage_images.sh --task=move --ignoreFile=/TO_COMPRESS/ \
+    /volume1/IMPORTER /volume1/photo/ARCHIVE \
     && bash remove_empty_dirs.sh --delete /volume1/IMPORTER
+
+# camera videos: TO_COMPRESS -> IMPORTER/COMPRESSED (task run as user root)
+cd /volume1/scripts && bash compress_videos.sh --apply /volume1/IMPORTER/TO_COMPRESS
 ```
 
 Logs of every run are in `/volume1/scripts/logs/<date>/`. Run a new command

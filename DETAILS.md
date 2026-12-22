@@ -7,6 +7,7 @@ Complete reference for both scripts in the Photo and Video Organization Toolkit.
 - [manage_images.sh](#manage_imagesh)
 - [remove_empty_dirs.sh](#remove_empty_dirsh)
 - [extract_damaged.sh](#extract_damagedsh)
+- [compress_videos.sh](#compress_videossh)
 - [Processing Workflows](#processing-workflows)
 - [Testing Guide](#testing-guide)
 - [Troubleshooting](#troubleshooting)
@@ -532,6 +533,45 @@ How it works:
 
 DAMAGED_DIR must be outside ARCHIVE (otherwise the next scan finds the same
 files again); the script refuses to run otherwise.
+
+---
+
+## compress_videos.sh
+
+Compresses large videos (e.g. straight from a camera) to H.265 before they go
+into the archive. Diagram and quality table:
+[README → Compressing camera videos](README.md#compressing-camera-videos).
+
+```bash
+./compress_videos.sh [--apply] [--quality=standard|high|max] [--bitrate=MBPS] \
+    [--preset=NAME] [--image=NAME] [--ffmpeg=PATH] [--hw=qsv|none] SOURCE_DIR [OUTPUT_DIR]
+```
+
+How it works, for each video in SOURCE_DIR (sub-folders included, except
+`done/` and `failed/`; files changed in the last 5 minutes are left for the
+next run, they may still be copying):
+
+1. **Encode** with ffmpeg from a Docker image of a fixed version, on the
+   Intel GPU: GPU decoding + Quick Sync (`hevc_qsv`) first, then VAAPI
+   (`hevc_vaapi`), then CPU decoding + VAAPI. 10-bit input stays 10-bit
+   (Main10), 8-bit stays 8-bit. The output is MP4 tagged `hvc1` (plays in
+   Apple, Windows and browsers that support HEVC), with `+faststart`.
+2. **Metadata**: ExifTool copies Keys/UserData/ItemList, make, model, all
+   dates, GPS and rotation from the original; `touch -r` copies the file date
+   (manage_images.sh may use it to tell UTC from local time).
+3. **Checks**: the length must match (±1%), and `manage_images.sh` must give
+   the result the same archive name as the original. Otherwise the original
+   goes to `SOURCE_DIR/failed/` and the result is discarded.
+4. **Gain**: a result less than 10% smaller is discarded and the original
+   itself goes to OUTPUT_DIR unchanged.
+5. **Placing**: the result goes to OUTPUT_DIR (a used name gets `_1`, `_2`),
+   the original to `SOURCE_DIR/done/`. The result gets the owner of the
+   original; its permissions come from the folder (on Synology the inherited
+   ACL), the script does not `chmod`.
+
+Work files are in `SOURCE_DIR/.work` (removed at the end); a lock file
+prevents two runs at once. Log: `logs/compress_videos_<date>.log` next to the
+script.
 
 ---
 

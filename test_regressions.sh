@@ -144,6 +144,51 @@ be32() { printf "\\x$(printf %02x $(( ($1 >> 24) & 255 )))\\x$(printf %02x $(( (
 
 # make_mp4 PATH UNIX_TIMESTAMP — minimal MP4 (ftyp + moov/mvhd) whose
 # QuickTime CreateDate is the given moment (stored in UTC, as phones do).
+# make_video PATH UNIX_TIMESTAMP WIDTH HEIGHT DURATION_S [PAD_BYTES]
+# MP4 with mvhd + one track header (picture size), optionally followed by an
+# mdat box of PAD_BYTES zero bytes (a "large" camera file).
+make_video() {
+    local path="$1" qt=$(( $2 + 2082844800 )) w="$3" h="$4" dur="$5" pad="${6:-0}"
+    mkdir -p "$(dirname "$path")"
+    {
+        be32 20; printf 'ftypisom'; be32 512; printf 'isom'
+        be32 216; printf 'moov'
+        be32 108; printf 'mvhd'; be32 0; be32 "$qt"; be32 "$qt"; be32 1000; be32 $(( dur * 1000 ))
+        be32 65536; printf '\x01\x00'; printf '\x00%.0s' $(seq 1 10)
+        be32 65536; be32 0; be32 0; be32 0; be32 65536; be32 0; be32 0; be32 0; be32 1073741824
+        printf '\x00%.0s' $(seq 1 24); be32 2
+        be32 100; printf 'trak'
+        be32 92; printf 'tkhd'; be32 3; be32 "$qt"; be32 "$qt"; be32 1; be32 0; be32 $(( dur * 1000 ))
+        be32 0; be32 0; be32 0; be32 0
+        be32 65536; be32 0; be32 0; be32 0; be32 65536; be32 0; be32 0; be32 0; be32 1073741824
+        be32 $(( w * 65536 )); be32 $(( h * 65536 ))
+        if [ "$pad" -gt 0 ]; then be32 $(( pad + 8 )); printf 'mdat'; head -c "$pad" /dev/zero; fi
+    } > "$path"
+}
+
+# Fake ffmpeg for compress_videos.sh tests: writes a fresh small MP4 (no
+# camera metadata, wrong creation time, as a real re-encode may) to the last
+# argument. STUB_MODE: ok | fail | big | longer
+make_ffmpeg_stub() {
+    local stub="$1"
+    {
+        echo '#!/bin/bash'
+        declare -f be32 make_video
+        cat <<'STUB'
+[ -n "${STUB_ARGS:-}" ] && echo "$*" >> "$STUB_ARGS"
+in=""; prev=""; for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; done
+out="${!#}"
+case "${STUB_MODE:-ok}" in
+    fail) echo "Error: stub failure" >&2; exit 1 ;;
+    big) make_video "$out" 0 3840 2160 10 400000 ;;
+    longer) make_video "$out" 0 3840 2160 20 1000 ;;
+    *) make_video "$out" 0 3840 2160 10 1000 ;;
+esac
+STUB
+    } > "$stub"
+    chmod +x "$stub"
+}
+
 make_mp4() {
     local path="$1" qt_time=$(( $2 + 2082844800 ))   # QuickTime epoch = 1904
     mkdir -p "$(dirname "$path")"
@@ -713,6 +758,90 @@ test_extension_case() {
     assert_eq "$(count_files "$d/old")" "1" "in-place move: nothing lost or duplicated"
 }
 
+test_compress_videos() {
+    section "compress_videos.sh: metadata kept, same archive name, nothing lost"
+    local d="$WORK/compress" stub="$WORK/ffmpeg_stub" t
+    local C="$SCRIPT_DIR/compress_videos.sh"
+    make_ffmpeg_stub "$stub"
+    t=$(date -u -d "2023-07-01 04:12:38" +%s)
+    make_video "$d/src/DSC_0001.MOV" "$t" 3840 2160 10 300000
+    "$EXIFTOOL" -q -overwrite_original -Make="NIKON CORPORATION" -Model="NIKON Z50_2" "$d/src/DSC_0001.MOV"
+    touch -d "2023-07-01 08:00:00" "$d/src/DSC_0001.MOV"
+    make_video "$d/src/sub/clip.mp4" "$t" 1920 1080 10 200000
+    touch -d "2023-07-01 08:00:00" "$d/src/sub/clip.mp4"
+    local want; want=$(LOG_DIR="$WORK/logs" "$MANAGE" --jobs=1 "$d/src" "$d/arch" 2>&1 | grep -o 'VID_[0-9_]*' | sort -u | head -1)
+
+    # preview changes nothing
+    local before; before=$(tree_signature "$d")
+    LOG_DIR="$WORK/logs" "$C" --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_eq "$(tree_signature "$d")" "$before" "preview: nothing changed"
+    assert_eq "$(grep -c 'WOULD COMPRESS' "$WORK/last_run.log")" "2" "preview lists both videos"
+
+    LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_exists "$d/out/DSC_0001.mp4" "compressed camera video in output"
+    assert_exists "$d/out/clip.mp4" "compressed phone video in output"
+    assert_exists "$d/src/done/DSC_0001.MOV" "original kept in done/"
+    assert_exists "$d/src/done/sub/clip.mp4" "original kept in done/ with its sub-folder"
+    assert_eq "$("$EXIFTOOL" -s3 -Make "$d/out/DSC_0001.mp4")" "NIKON CORPORATION" "camera make copied from the original"
+    assert_eq "$(md5 "$d/src/done/DSC_0001.MOV" | wc -c)" "33" "original readable in done/"
+    local got; got=$(LOG_DIR="$WORK/logs" "$MANAGE" --jobs=1 "$d/out" "$d/arch" 2>&1 | grep -o 'VID_[0-9_]*' | sort -u | head -1)
+    assert_eq "$got" "$want" "compressed video gets the same archive name ($want)"
+    assert_missing "$d/src/.work" "work folder removed"
+
+    # second run: done/ is not processed again
+    LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_eq "$(count_files "$d/out")" "2" "second run: nothing new"
+
+    section "compress_videos.sh: failures keep the original, no overwrite"
+    make_video "$d/src/F1.MOV" "$t" 3840 2160 10 300000; touch -d "2023-07-01 08:00:00" "$d/src/F1.MOV"
+    STUB_MODE=fail LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_exists "$d/src/failed/F1.MOV" "ffmpeg error: original moved to failed/"
+    assert_missing "$d/out/F1.mp4" "ffmpeg error: no result in output"
+
+    make_video "$d/src/L1.MOV" "$t" 3840 2160 10 300000; touch -d "2023-07-01 08:00:00" "$d/src/L1.MOV"
+    STUB_MODE=longer LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_exists "$d/src/failed/L1.MOV" "different length: original moved to failed/"
+    assert_missing "$d/out/L1.mp4" "different length: no result in output"
+
+    make_video "$d/src/B1.MOV" "$t" 3840 2160 10 3000; touch -d "2023-07-01 08:00:00" "$d/src/B1.MOV"
+    local b1; b1=$(md5 "$d/src/B1.MOV")
+    STUB_MODE=big LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_eq "$(md5 "$d/out/B1.MOV")" "$b1" "no gain: original moved to output unchanged"
+
+    make_video "$d/src/DSC_0001.MOV" "$t" 3840 2160 10 300000; touch -d "2023-07-01 08:00:00" "$d/src/DSC_0001.MOV"
+    local first; first=$(md5 "$d/out/DSC_0001.mp4")
+    LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_eq "$(md5 "$d/out/DSC_0001.mp4")" "$first" "existing result not overwritten"
+    assert_exists "$d/out/DSC_0001_1.mp4" "second result gets _1"
+
+    make_video "$d/src/Q1.MOV" "$t" 3840 2160 10 300000; touch -d "2023-07-01 08:00:00" "$d/src/Q1.MOV"
+    STUB_ARGS="$WORK/stub_args" LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" --hw=qsv "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_eq "$(grep -c 'hevc_qsv' "$WORK/stub_args")" "1" "--hw=qsv uses the Quick Sync encoder"
+    assert_exists "$d/out/Q1.mp4" "--hw=qsv result in output"
+    LOG_DIR="$WORK/logs" "$C" --hw=bogus "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_eq "$?" "1" "unknown --hw value refused"
+
+    make_video "$d/src/NEW.MOV" "$t" 3840 2160 10 300000
+    LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$d/src" "$d/out" > "$WORK/last_run.log" 2>&1
+    assert_exists "$d/src/NEW.MOV" "file changed in the last minutes (still copying) left alone"
+
+    section "compress_videos.sh: COMPRESSED next to the source, quality levels"
+    local e="$WORK/compress2"
+    make_video "$e/IMPORTER/TO_COMPRESS/DSC_0002.MOV" "$t" 3840 2160 10 50000000
+    touch -d "2023-07-01 08:00:00" "$e/IMPORTER/TO_COMPRESS/DSC_0002.MOV"
+    LOG_DIR="$WORK/logs" "$C" --quality=standard "$e/IMPORTER/TO_COMPRESS" > "$WORK/last_run.log" 2>&1
+    assert_missing "$e/IMPORTER/COMPRESSED" "preview does not create the output folder"
+    assert_eq "$(grep -c '\-> 25 Mb/s' "$WORK/last_run.log")" "1" "4K at quality standard: 25 Mb/s"
+    LOG_DIR="$WORK/logs" "$C" --bitrate=40 "$e/IMPORTER/TO_COMPRESS" > "$WORK/last_run.log" 2>&1
+    assert_eq "$(grep -c '\-> 40 Mb/s' "$WORK/last_run.log")" "1" "--bitrate=40: 40 Mb/s"
+    LOG_DIR="$WORK/logs" "$C" --quality=best "$e/IMPORTER/TO_COMPRESS" > "$WORK/last_run.log" 2>&1
+    assert_eq "$?" "1" "unknown --quality refused"
+    LOG_DIR="$WORK/logs" "$C" --apply --ffmpeg="$stub" "$e/IMPORTER/TO_COMPRESS" > "$WORK/last_run.log" 2>&1
+    assert_exists "$e/IMPORTER/COMPRESSED/DSC_0002.mp4" "default output: COMPRESSED next to the source"
+    assert_exists "$e/IMPORTER/TO_COMPRESS/done/DSC_0002.MOV" "original in TO_COMPRESS/done"
+    assert_eq "$(stat -c %Y "$e/IMPORTER/COMPRESSED/DSC_0002.mp4")" "$(stat -c %Y "$e/IMPORTER/TO_COMPRESS/done/DSC_0002.MOV")" "file date copied from the original"
+}
+
 build_mode_corpus() {
     local d="$1" i
     for i in 1 2 3 4 5 6 7 8; do
@@ -1147,6 +1276,7 @@ test_preview_plan
 test_kept_copy_name_and_name_date
 test_damaged_in_summary
 test_extract_damaged
+test_compress_videos
 test_staging_leftover
 test_pipe_in_names
 test_extension_case
