@@ -175,6 +175,13 @@ set_lock_file() {
     LOCK_FILE="/tmp/manage_images_output_${lock_hash}.lock"
 }
 
+# Is the process running, whoever owns it? kill -0 alone also fails for a live
+# process of another user (no permission), so /proc and ps are asked as well.
+pid_running() {
+    [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ] || ps -p "$1" >/dev/null 2>&1
+}
+
 # ====================================
 # FUNCTIONS
 # ====================================
@@ -2338,7 +2345,7 @@ main() {
         local lock_time
         lock_time=$(tail -n 1 "$LOCK_FILE" 2>/dev/null)
 
-        if [ -n "$lock_pid" ] && kill -0 "$lock_pid" >/dev/null 2>&1; then
+        if pid_running "$lock_pid"; then
             echo "Error: Another instance is already running for the same output directory"
             echo "  Lock file: $LOCK_FILE"
             echo "  Process ID: $lock_pid"

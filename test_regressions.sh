@@ -713,6 +713,28 @@ test_preview_plan() {
     assert_exists "$d/arch/2008/03/30/IMG_20080330_110306.jpg" "the identical copy stays"
 }
 
+test_lock_file() {
+    section "lock: a running process blocks (also another user's), a dead one does not"
+    local d="$WORK/lock" lock dead
+    make_jpeg "$d/src/a.jpg" "2023:09:09 09:09:09"
+    mkdir -p "$d/out"
+    lock="/tmp/manage_images_output_$(printf '%s' "$(cd "$d/out" && pwd -P)" | md5sum | cut -d' ' -f1).lock"
+
+    # PID 1 always runs and belongs to root: kill -0 has no permission for it
+    printf '1\n2026-01-01 00:00:00\n' > "$lock"
+    if run_manage --task=copy "$d/src" "$d/out"; then fail "second run refused"; else pass "second run refused"; fi
+    assert_eq "$(grep -c 'Another instance is already running' "$WORK/last_run.log")" "1" "message names the running instance"
+    assert_exists "$lock" "lock of the running instance kept"
+    assert_eq "$(count_files "$d/out")" "0" "nothing copied while locked"
+
+    sleep 0 & dead=$!; wait "$dead"
+    printf '%s\n2026-01-01 00:00:00\n' "$dead" > "$lock"
+    run_manage --task=copy "$d/src" "$d/out"
+    assert_eq "$(count_files "$d/out")" "1" "stale lock removed, files copied"
+    assert_missing "$lock" "lock removed at the end"
+    rm -f "$lock"
+}
+
 test_staging_leftover() {
     section "leftover staging file of an interrupted run is ignored and removed"
     local d="$WORK/leftover"
@@ -1277,6 +1299,7 @@ test_kept_copy_name_and_name_date
 test_damaged_in_summary
 test_extract_damaged
 test_compress_videos
+test_lock_file
 test_staging_leftover
 test_pipe_in_names
 test_extension_case
