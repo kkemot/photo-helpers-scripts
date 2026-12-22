@@ -303,7 +303,9 @@ for f in "${FILES[@]}"; do
         reason="ffmpeg failed: $(grep -iE 'error|invalid|failed' "$WORK/ffmpeg.log" | tail -1)"
     else
         # metadata from the original: dates, camera, GPS, rotation
-        "$EXIFTOOL" -q -q -overwrite_original -tagsFromFile "$f" -Keys:all -UserData:all -ItemList:all \
+        # (_in_place: plain -overwrite_original makes a new file and sets its mode, which
+        # drops the ACL inherited from the folder on Synology)
+        "$EXIFTOOL" -q -q -overwrite_original_in_place -tagsFromFile "$f" -Keys:all -UserData:all -ItemList:all \
             -Make -Model -CreateDate -ModifyDate -TrackCreateDate -TrackModifyDate -MediaCreateDate \
             -MediaModifyDate -DateTimeOriginal -GPSCoordinates -Rotation "$tmp" >/dev/null 2>&1
         touch -r "$f" "$tmp"    # file date too: manage_images.sh may use it for the time zone
