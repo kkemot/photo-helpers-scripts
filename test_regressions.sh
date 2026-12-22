@@ -229,7 +229,25 @@ run_cleanup() { "$CLEANUP" "$@" > "$WORK/last_run.log" 2>&1; }
 # -----------------------------------------------------------------------------
 # Setup
 # -----------------------------------------------------------------------------
+# Some tests put stand-in programs (md5sum, ffmpeg) into the work directory. Where
+# the temporary directory does not allow running programs (/tmp mounted noexec, e.g.
+# on a Synology NAS), a directory next to this script is used instead.
+can_run_programs() {
+    local probe="$1/probe.sh" rc
+    printf '#!/bin/bash\nexit 0\n' > "$probe" && chmod +x "$probe" && "$probe" 2>/dev/null; rc=$?
+    rm -f "$probe"; return "$rc"
+}
 WORK="$(mktemp -d)"
+if ! can_run_programs "$WORK"; then
+    noexec_dir="$WORK"
+    rm -rf "$WORK"
+    WORK="$(mktemp -d "$SCRIPT_DIR/.test_work.XXXXXX")" || exit 2
+    if ! can_run_programs "$WORK"; then
+        rm -rf "$WORK"
+        echo "Setup error: programs cannot be run from $noexec_dir or $SCRIPT_DIR; set TMPDIR to another directory" >&2
+        exit 2
+    fi
+fi
 cleanup_work() {
     if [ "$KEEP" = "yes" ]; then
         info "Work directory kept: $WORK"

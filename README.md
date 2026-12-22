@@ -739,7 +739,9 @@ What to expect:
 
 `test_regressions.sh` checks both scripts for correctness in ~30 seconds.
 Each test builds a tiny scenario in a temporary directory, runs the real
-script and inspects the files on disk. It covers:
+script and inspects the files on disk. If `/tmp` does not allow running
+programs (e.g. on a Synology NAS), a directory next to the script is used and
+removed at the end. It covers:
 
 - `move` with target == source (or nested inside it) never deletes files
 - dry-run modifies nothing; parsed dates are written only into the destination copy
